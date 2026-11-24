@@ -1,0 +1,254 @@
+// Device, configuration, error handling and enumeration.
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "bass_test.hpp"
+
+TEST_CASE("version reports BASS 2.4 for BASS and BASS_FX", "[api]")
+{
+    REQUIRE(HIWORD(BASS_GetVersion()) == BASSVERSION);
+    REQUIRE(HIWORD(BASS_FX_GetVersion()) == BASSVERSION);
+}
+
+TEST_CASE("error codes are per-thread and cleared on read", "[api]")
+{
+    BASS_ErrorGetCode();
+
+    SECTION("invalid handle")
+    {
+        REQUIRE(BASS_ChannelIsActive(0xDEADBEEF) == BASS_ACTIVE_STOPPED);
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+        // Reading clears the slot.
+        REQUIRE(BASS_ErrorGetCode() == BASS_OK);
+    }
+
+    SECTION("operations without initialisation fail with BASS_ERROR_INIT")
+    {
+        REQUIRE(BASS_StreamCreateFile(FALSE, "/does/not/exist.wav", 0, 0, 0) == 0);
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_INIT);
+        REQUIRE(BASS_ChannelPlay(1, FALSE) == FALSE);
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+    }
+}
+
+TEST_CASE("configuration options round-trip", "[api]")
+{
+    REQUIRE(BASS_GetConfig(BASS_CONFIG_BUFFER) == 500);
+    REQUIRE(BASS_GetConfig(BASS_CONFIG_GVOL_STREAM) == 10000);
+    REQUIRE(BASS_GetConfig(BASS_CONFIG_NET_READTIMEOUT) == 10000);
+
+    REQUIRE(BASS_SetConfig(BASS_CONFIG_BUFFER, 250) == TRUE);
+    REQUIRE(BASS_GetConfig(BASS_CONFIG_BUFFER) == 250);
+    REQUIRE(BASS_SetConfig(BASS_CONFIG_BUFFER, 500) == TRUE);
+
+    REQUIRE(BASS_SetConfigPtr(BASS_CONFIG_NET_AGENT, "baol-test-agent") == TRUE);
+    const void* agent = BASS_GetConfigPtr(BASS_CONFIG_NET_AGENT);
+    REQUIRE(agent != nullptr);
+    REQUIRE(std::strcmp(static_cast<const char*>(agent), "baol-test-agent") == 0);
+    REQUIRE(BASS_GetConfigPtr(BASS_CONFIG_NET_PROXY) == nullptr);
+}
+
+TEST_CASE("device enumeration exposes the no-sound device at index 0", "[api][device]")
+{
+    BASS_DEVICEINFO info{};
+    REQUIRE(BASS_GetDeviceInfo(0, &info) == TRUE);
+    REQUIRE(info.name != nullptr);
+    REQUIRE(info.driver == nullptr);
+    REQUIRE((info.flags & BASS_DEVICE_ENABLED) != 0);
+
+    // Real OpenAL devices follow, up to the first out-of-range index.
+    int count = 0;
+    for (DWORD index = 1;; ++index)
+    {
+        BASS_DEVICEINFO device{};
+        if (BASS_GetDeviceInfo(index, &device) == 0)
+        {
+            REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_DEVICE);
+            break;
+        }
+        REQUIRE(device.name != nullptr);
+        REQUIRE(device.driver != nullptr);
+        REQUIRE((device.flags & BASS_DEVICE_ENABLED) != 0);
+        ++count;
+        REQUIRE(index < 64);
+    }
+    REQUIRE(count >= 1);
+}
+
+TEST_CASE("init, info, pause/start and free", "[api][device]")
+{
+    bass_test::Device device(0, 44100, BASS_DEVICE_3D);
+
+    BASS_INFO info{};
+    REQUIRE(BASS_GetInfo(&info) == TRUE);
+    REQUIRE(info.freq > 0);
+    REQUIRE(info.speakers >= 2);
+    REQUIRE((info.initflags & BASS_DEVICE_3D) != 0);
+
+    // A second initialisation must not succeed.
+    REQUIRE(BASS_Init(0, 44100, 0, nullptr, nullptr) == FALSE);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ALREADY);
+
+    REQUIRE(BASS_IsStarted() == 1);
+    REQUIRE(BASS_Pause() == TRUE);
+    REQUIRE(BASS_IsStarted() == 0);
+    REQUIRE(BASS_Start() == TRUE);
+    REQUIRE(BASS_IsStarted() == 1);
+
+    REQUIRE(BASS_Stop() == TRUE);
+    REQUIRE(BASS_IsStarted() == 0);
+    REQUIRE(BASS_Start() == TRUE);
+
+    REQUIRE(BASS_SetVolume(0.25f) == TRUE);
+    REQUIRE(BASS_GetVolume() == 0.25f);
+    REQUIRE(BASS_SetVolume(1.0f) == TRUE);
+
+    REQUIRE(BASS_Free() == TRUE);
+    REQUIRE(BASS_Free() == FALSE);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_INIT);
+}
+
+TEST_CASE("3D factors and listener position round-trip", "[api][3d]")
+{
+    bass_test::Device device(0);
+
+    REQUIRE(BASS_Set3DFactors(2.0f, 0.5f, 1.5f) == TRUE);
+    float dist = 0, roll = 0, doppler = 0;
+    REQUIRE(BASS_Get3DFactors(&dist, &roll, &doppler) == TRUE);
+    REQUIRE(dist == 2.0f);
+    REQUIRE(roll == 0.5f);
+    REQUIRE(doppler == 1.5f);
+
+    const BASS_3DVECTOR position{1.0f, 2.0f, 3.0f};
+    const BASS_3DVECTOR velocity{0.1f, 0.0f, 0.0f};
+    const BASS_3DVECTOR front{0.0f, -1.0f, 0.0f};
+    const BASS_3DVECTOR top{0.0f, 0.0f, 1.0f};
+    REQUIRE(BASS_Set3DPosition(&position, &velocity, &front, &top) == TRUE);
+
+    BASS_3DVECTOR outPosition{}, outVelocity{}, outFront{}, outTop{};
+    REQUIRE(BASS_Get3DPosition(&outPosition, &outVelocity, &outFront, &outTop) == TRUE);
+    REQUIRE(outPosition.x == 1.0f);
+    REQUIRE(outPosition.y == 2.0f);
+    REQUIRE(outPosition.z == 3.0f);
+    REQUIRE(outFront.y == -1.0f);
+    REQUIRE(outTop.z == 1.0f);
+
+    BASS_Apply3D();
+
+    // Leaving values untouched by passing NULL keeps the previous ones.
+    REQUIRE(BASS_Set3DPosition(nullptr, nullptr, nullptr, nullptr) == TRUE);
+    REQUIRE(BASS_Get3DPosition(&outPosition, nullptr, nullptr, nullptr) == TRUE);
+    REQUIRE(outPosition.x == 1.0f);
+}
+
+TEST_CASE("unsupported plugins fail instead of pretending", "[api]")
+{
+    REQUIRE(BASS_PluginLoad("libbass_aac.so", 0) == 0);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_NOTAVAIL);
+    REQUIRE(BASS_PluginFree(1) == FALSE);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}
+
+TEST_CASE("BASS_ChannelLock provides real cross-thread exclusion", "[api][lock]")
+{
+    bass_test::Device device(0);
+    const HSTREAM stream = BASS_StreamCreate(48000, 1, BASS_STREAM_DECODE, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    // An unlock without a matching lock is an error, not a silent success.
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == FALSE);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ALREADY);
+
+    // Recursive locking by the same thread is allowed and needs matching unlocks.
+    REQUIRE(BASS_ChannelLock(stream, TRUE) == TRUE);
+    REQUIRE(BASS_ChannelLock(stream, TRUE) == TRUE);
+
+    // No Catch2 assertion may run on the worker thread (Catch2 is not thread
+    // safe, and TSan flags it), so it only records what it observed.
+    std::atomic<bool> otherEntered{false};
+    std::atomic<bool> otherLocked{false};
+    std::atomic<bool> otherUnlocked{false};
+    std::atomic<bool> otherReady{false};
+    std::thread other([&] {
+        otherReady = true;                                     // about to block
+        otherLocked = BASS_ChannelLock(stream, TRUE) == TRUE;   // blocks while we hold it
+        otherEntered = true;
+        otherUnlocked = BASS_ChannelLock(stream, FALSE) == TRUE;
+    });
+    while (!otherReady.load())
+    {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(otherEntered.load() == false);  // still excluded
+
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == TRUE);  // depth 2 -> 1
+    REQUIRE(otherEntered.load() == false);             // still excluded
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == TRUE);  // depth 1 -> 0, releases
+    other.join();
+    REQUIRE(otherLocked.load());
+    REQUIRE(otherEntered.load());
+    REQUIRE(otherUnlocked.load());
+
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("freeing a locked channel waits for its owner", "[api][lock]")
+{
+    bass_test::Device device(0);
+    const HSTREAM stream = BASS_StreamCreate(48000, 1, BASS_STREAM_DECODE, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+    REQUIRE(BASS_ChannelLock(stream, TRUE) == TRUE);
+
+    std::atomic<bool> attempted{false};
+    std::atomic<bool> freed{false};
+    std::thread other([&] {
+        attempted = true;
+        freed = BASS_StreamFree(stream) == TRUE;  // must block until we unlock
+    });
+    while (!attempted.load())
+    {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(freed.load() == false);  // still waiting
+
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == TRUE);
+    other.join();
+    REQUIRE(freed.load());
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}
+
+TEST_CASE("freeing a channel from inside its own lock completes on unlock", "[api][lock]")
+{
+    bass_test::Device device(0);
+    const HSTREAM stream = BASS_StreamCreate(48000, 1, BASS_STREAM_DECODE, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+    REQUIRE(BASS_ChannelLock(stream, TRUE) == TRUE);
+
+    // BASS completes the free when the last lock is released, so the call itself
+    // returns TRUE and the handle stays usable until then.
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+    REQUIRE(BASS_ChannelLock(stream, TRUE) == TRUE);   // still resolvable
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == TRUE);  // depth 2 -> 1
+    REQUIRE(BASS_ChannelLock(stream, FALSE) == TRUE);  // last unlock frees it
+
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}
+
+TEST_CASE("device free invalidates channels locked by its caller", "[api][lock]")
+{
+    bass_test::Device device(0);
+    auto h = BASS_StreamCreate(48000, 1, 0, STREAMPROC_PUSH, nullptr);
+    REQUIRE(h);
+    REQUIRE(BASS_ChannelLock(h, TRUE));
+    REQUIRE(BASS_Free());
+    REQUIRE_FALSE(BASS_ChannelLock(h, FALSE));
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}

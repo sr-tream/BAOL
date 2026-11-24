@@ -1,0 +1,407 @@
+// Push ("STREAMPROC_PUSH") streams: the low-latency path used for voice chat and
+// other streamed PCM, including BASS_StreamPutData / BASS_DATA_AVAILABLE
+// buffer accounting.
+#include <cstring>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "bass_test.hpp"
+
+namespace
+{
+constexpr DWORD kRate = 48000;
+constexpr DWORD kChans = 1;
+
+std::vector<int16_t> MakeSine(size_t frames, double frequency = 440.0, uint32_t rate = kRate)
+{
+    std::vector<int16_t> samples(frames);
+    for (size_t i = 0; i < frames; ++i)
+    {
+        const double t = static_cast<double>(i) / static_cast<double>(rate);
+        samples[i] = static_cast<int16_t>(12000.0 * std::sin(2.0 * M_PI * frequency * t));
+    }
+    return samples;
+}
+}  // namespace
+
+TEST_CASE("push stream carries BASS push semantics", "[push]")
+{
+    bass_test::Device device(0, kRate);
+
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, 0, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    BASS_CHANNELINFO info{};
+    REQUIRE(BASS_ChannelGetInfo(stream, &info) == TRUE);
+    REQUIRE(info.freq == kRate);
+    REQUIRE(info.chans == kChans);
+    REQUIRE(info.ctype == BASS_CTYPE_STREAM);
+
+    // Nothing queued yet.
+    REQUIRE(BASS_StreamPutData(stream, nullptr, 0) == 0);
+    REQUIRE(BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE) == 0);
+    REQUIRE(BASS_ChannelGetLength(stream, BASS_POS_BYTE) == static_cast<QWORD>(-1));
+
+    // A push stream cannot play before initialisation of the device, but here it
+    // is initialised: it starts and immediately reports a stall (no data).
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STALLED);
+
+    const auto pcm = MakeSine(kRate / 10);  // 100 ms
+    const DWORD bytes = static_cast<DWORD>(pcm.size() * sizeof(int16_t));
+
+    // BASS_StreamPutData returns the new level of the push buffer.
+    REQUIRE(BASS_StreamPutData(stream, pcm.data(), bytes) == bytes);
+    REQUIRE(BASS_StreamPutData(stream, nullptr, 0) == bytes);
+    REQUIRE(fixtures::WaitFor([stream] { return BASS_ChannelIsActive(stream) == BASS_ACTIVE_PLAYING; }));
+
+    // The feeder moves data from the push buffer into the playback buffer, so the
+    // two counters together never exceed what was pushed.
+    REQUIRE(fixtures::WaitFor([&] {
+        const DWORD pending = BASS_StreamPutData(stream, nullptr, 0);
+        const DWORD playback = BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE);
+        return pending == 0 && playback > 0;
+    }));
+
+    // Position advances in bytes at the stream's rate.
+    REQUIRE(fixtures::WaitFor(
+        [stream] { return BASS_ChannelGetPosition(stream, BASS_POS_BYTE) > 0; }));
+
+    // Real sample data cannot be retrieved from a playback channel.
+    std::vector<uint8_t> buffer(1024);
+    REQUIRE(BASS_ChannelGetData(stream, buffer.data(), static_cast<DWORD>(buffer.size())) ==
+            static_cast<DWORD>(-1));
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_NOTAVAIL);
+
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+    REQUIRE(BASS_ErrorGetCode() == BASS_OK);
+}
+
+TEST_CASE("push stream input is bounded by the buffer level", "[push]")
+{
+    bass_test::Device device(0, kRate);
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, 0, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    // The usual streaming guard: pending + playback + length must stay within
+    // the stream's budget.
+    const size_t maxBufferedBytes = static_cast<size_t>(kRate) * sizeof(int16_t) / 2;  // 500 ms
+
+    const auto pcm = MakeSine(kRate / 50);  // 20 ms blocks
+    const DWORD blockBytes = static_cast<DWORD>(pcm.size() * sizeof(int16_t));
+
+    size_t accepted = 0;
+    for (int i = 0; i < 200; ++i)
+    {
+        const DWORD pending = BASS_StreamPutData(stream, nullptr, 0);
+        const DWORD playback = BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE);
+        REQUIRE(pending != static_cast<DWORD>(-1));
+        REQUIRE(playback != static_cast<DWORD>(-1));
+        const size_t buffered = static_cast<size_t>(pending) + static_cast<size_t>(playback);
+        REQUIRE(buffered <= maxBufferedBytes);
+
+        if (buffered + blockBytes > maxBufferedBytes)
+        {
+            break;
+        }
+        REQUIRE(BASS_StreamPutData(stream, pcm.data(), blockBytes) != static_cast<DWORD>(-1));
+        ++accepted;
+    }
+    REQUIRE(accepted > 0);
+
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(fixtures::WaitFor([&] {
+        return BASS_StreamPutData(stream, nullptr, 0) == 0 &&
+               BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE) == 0;
+    }));
+
+    // With the buffers empty the stream reports BASS_ACTIVE_STALLED again.
+    REQUIRE(fixtures::WaitFor([stream] { return BASS_ChannelIsActive(stream) == BASS_ACTIVE_STALLED; }));
+
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("push stream honours BASS_ATTRIB_NOBUFFER and pause/resume", "[push]")
+{
+    bass_test::Device device(0, kRate);
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, BASS_SAMPLE_3D, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    // The low-latency hint a voice-chat client sets.
+    REQUIRE(BASS_ChannelSetAttribute(stream, BASS_ATTRIB_NOBUFFER, 1.0f) == TRUE);
+    float noBuffer = 0.0f;
+    REQUIRE(BASS_ChannelGetAttribute(stream, BASS_ATTRIB_NOBUFFER, &noBuffer) == TRUE);
+    REQUIRE(noBuffer == 1.0f);
+
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(BASS_ChannelPause(stream) == TRUE);
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_PAUSED);
+
+    const auto pcm = MakeSine(kRate / 10);
+    REQUIRE(BASS_StreamPutData(stream, pcm.data(), static_cast<DWORD>(pcm.size() * sizeof(int16_t))) > 0);
+
+    const QWORD pausedPosition = BASS_ChannelGetPosition(stream, BASS_POS_BYTE);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    REQUIRE(BASS_ChannelGetPosition(stream, BASS_POS_BYTE) == pausedPosition);
+
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_PLAYING);
+
+    REQUIRE(BASS_ChannelStop(stream) == TRUE);
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED);
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("a repeated Play keeps buffered audio and the position", "[push]")
+{
+    bass_test::Device device(0, kRate);
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, 0, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    const auto pcm = MakeSine(kRate * 2);  // 2 s
+    REQUIRE(BASS_StreamPutData(stream, pcm.data(), static_cast<DWORD>(pcm.size() * sizeof(int16_t))) > 0);
+
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(fixtures::WaitFor(
+        [stream] { return BASS_ChannelGetPosition(stream, BASS_POS_BYTE) > 0; }));
+
+    const DWORD buffered = BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE);
+    const QWORD position = BASS_ChannelGetPosition(stream, BASS_POS_BYTE);
+
+    // Playing an already playing channel is a no-op: the OpenAL source and its
+    // queue must survive, otherwise audio is dropped mid-stream.
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+    REQUIRE(BASS_ChannelGetData(stream, nullptr, BASS_DATA_AVAILABLE) + 8192 >= buffered);
+    REQUIRE(BASS_ChannelGetPosition(stream, BASS_POS_BYTE) + 8192 >= position);
+
+    // Restarting is explicit: it rewinds and drops the queue.
+    REQUIRE(BASS_ChannelPlay(stream, TRUE) == TRUE);
+    REQUIRE(fixtures::WaitFor(
+        [stream, position] { return BASS_ChannelGetPosition(stream, BASS_POS_BYTE) < position; }));
+
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("STREAMPROC push flag combinations and invalid arguments", "[push]")
+{
+    bass_test::Device device(0, kRate);
+
+    // 3D requires mono channels.
+    REQUIRE(BASS_StreamCreate(kRate, 2, BASS_SAMPLE_3D, STREAMPROC_PUSH, nullptr) == 0);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_FORMAT);
+
+    REQUIRE(BASS_StreamCreate(0, 1, 0, STREAMPROC_PUSH, nullptr) == 0);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+
+    REQUIRE(BASS_StreamCreate(kRate, 1, 0, nullptr, nullptr) == 0);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+
+    const HSTREAM stream = BASS_StreamCreate(kRate, 1, BASS_SAMPLE_FLOAT, STREAMPROC_PUSH, nullptr);
+    REQUIRE(stream != 0);
+
+    // Float push streams take 32-bit samples; BASS_ChannelBytes2Seconds uses the
+    // 4-byte sample size.
+    REQUIRE(BASS_ChannelBytes2Seconds(stream, static_cast<QWORD>(kRate) * 4) == Approx(1.0));
+    REQUIRE(BASS_ChannelSeconds2Bytes(stream, 1.0) == static_cast<QWORD>(kRate) * 4);
+
+    const std::vector<float> floats(4800, 0.25f);
+    REQUIRE(BASS_StreamPutData(stream, floats.data(), static_cast<DWORD>(floats.size() * sizeof(float))) ==
+            static_cast<DWORD>(floats.size() * sizeof(float)));
+
+    REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("a decode stream may free itself from its own data callback", "[push][lifetime]")
+{
+    // Regression: Decoder::Read runs the user's STREAMPROC, which is allowed to
+    // call BASS_StreamFree. The decoder and the channel buffers must survive that
+    // re-entrant free instead of being used after destruction.
+    bass_test::Device device(0, kRate);
+
+    struct State
+    {
+        std::atomic<int> calls{0};
+        std::atomic<bool> nestedReturned{false};
+        HSTREAM handle{0};
+    } state;
+
+    auto proc = +[](HSTREAM handle, void* buffer, DWORD length, void* user) -> DWORD {
+        auto* s = static_cast<State*>(user);
+        if (s->calls.fetch_add(1) == 0)
+        {
+            // A nested read from inside the callback must be rejected, not
+            // allowed to resize the buffers the outer read is filling - request
+            // much more than the outer call so a reallocation would show up.
+            std::vector<char> nested(static_cast<size_t>(length) * 16);
+            s->nestedReturned =
+                BASS_ChannelGetData(handle, nested.data(), static_cast<DWORD>(nested.size())) == 0;
+            REQUIRE(BASS_StreamFree(handle) == TRUE);
+            std::memset(buffer, 0, length);
+            return length;  // data for a stream that no longer exists
+        }
+        std::memset(buffer, 0, length);
+        return length;
+    };
+
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, BASS_STREAM_DECODE, proc, &state);
+    REQUIRE(stream != 0);
+    state.handle = stream;
+
+    std::vector<int16_t> pcm(256 * kChans);
+    // The callback frees the stream, so the read must report no frames and the
+    // handle must be gone afterwards - without touching freed memory.
+    REQUIRE(BASS_ChannelGetData(stream, pcm.data(), static_cast<DWORD>(pcm.size() * sizeof(int16_t))) == 0);
+    REQUIRE(state.calls.load() == 1);
+    REQUIRE(state.nestedReturned.load());
+    REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED);
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}
+
+TEST_CASE("a playing stream may free itself from its STREAMPROC", "[push][lifetime]")
+{
+    // The playback path nests two operations (ServiceAudio -> PumpSource), so this
+    // catches accounting that subtracts the whole nesting depth instead of the one
+    // token the thread holds.
+    bass_test::Device device(0, kRate);
+
+    struct State
+    {
+        std::atomic<int> calls{0};
+        std::atomic<bool> freed{false};
+        HSTREAM handle{0};
+    } state;
+
+    auto proc = +[](HSTREAM handle, void* buffer, DWORD length, void* user) -> DWORD {
+        auto* s = static_cast<State*>(user);
+        if (s->calls.fetch_add(1) == 0)
+        {
+            s->freed = BASS_StreamFree(handle) == TRUE;
+            std::memset(buffer, 0, length);
+            return length;
+        }
+        std::memset(buffer, 0, length);
+        return length;
+    };
+
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, 0, proc, &state);
+    REQUIRE(stream != 0);
+    state.handle = stream;
+    REQUIRE(BASS_ChannelPlay(stream, FALSE) == TRUE);
+
+    REQUIRE(fixtures::WaitFor([&] { return state.calls.load() > 0; }, 3000));
+    REQUIRE(state.freed.load());
+
+    // The free happened while playing: the handle must be gone and nothing may
+    // deadlock waiting for the playback operation to finish.
+    REQUIRE(fixtures::WaitFor([&] {
+        return BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED &&
+               BASS_ErrorGetCode() == BASS_ERROR_HANDLE;
+    }, 3000));
+}
+
+extern "C" int BASSDEF(BAOL_TestActiveOps)(DWORD);
+
+TEST_CASE("a self-free drains after an operation admitted on another thread", "[lifetime][concurrency]")
+{
+    // The deadlock this guards against: thread A frees its stream from inside a
+    // STREAMPROC while thread B is already admitted to the same channel. The
+    // teardown must not run inside A's frame (it would wait for B while holding a
+    // lock B needs), and it must still complete once both frames are gone.
+    // Decode streams need no device: only these two readers can take tokens.
+    struct State
+    {
+        std::atomic<bool> inProc{false};
+        std::atomic<bool> observed{false};
+        std::atomic<bool> freed{false};
+    } state;
+
+    auto proc = +[](HSTREAM handle, void* buffer, DWORD length, void* user) -> DWORD {
+        auto* s = static_cast<State*>(user);
+        if (!s->inProc.exchange(true))
+        {
+            // Hold the first frame open until the second thread has entered.
+            s->observed = fixtures::WaitFor([handle] { return BAOL_TestActiveOps(handle) == 2; }, 5000);
+            s->freed = BASS_StreamFree(handle) == TRUE;
+        }
+        std::memset(buffer, 0, length);
+        return length;
+    };
+
+    const HSTREAM stream = BASS_StreamCreate(kRate, kChans, BASS_STREAM_DECODE, proc, &state);
+    REQUIRE(stream != 0);
+
+    std::thread first([&] {
+        std::vector<int16_t> pcm(256 * kChans);
+        BASS_ChannelGetData(stream, pcm.data(), static_cast<DWORD>(pcm.size() * sizeof(int16_t)));
+    });
+
+    const bool entered = fixtures::WaitFor([&] { return state.inProc.load(); }, 5000);
+
+    std::thread second([&] {
+        std::vector<int16_t> pcm(256 * kChans);
+        BASS_ChannelGetData(stream, pcm.data(), static_cast<DWORD>(pcm.size() * sizeof(int16_t)));
+    });
+
+    // CTest owns the process timeout; neither worker may outlive state.
+    first.join();
+    second.join();
+    REQUIRE(entered);
+    REQUIRE(state.observed.load());
+    REQUIRE(state.freed.load());
+    REQUIRE(fixtures::WaitFor([&] {
+        return BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED &&
+               BASS_ErrorGetCode() == BASS_ERROR_HANDLE;
+    }, 5000));
+}
+
+TEST_CASE("free and final unlock in STREAMPROC do not drain the current operation", "[lifetime][lock]")
+{
+    bass_test::Device device(0, kRate);
+    bool unlocked = false;
+    auto proc = +[](HSTREAM h, void* buffer, DWORD length, void* user) -> DWORD {
+        *static_cast<bool*>(user) = BASS_StreamFree(h) && BASS_ChannelLock(h, FALSE);
+        std::memset(buffer, 0, length);
+        return length;
+    };
+    auto h = BASS_StreamCreate(kRate, 1, BASS_STREAM_DECODE, proc, &unlocked);
+    REQUIRE(h != 0);
+    REQUIRE(BASS_ChannelLock(h, TRUE));
+    int16_t sample{};
+    BASS_ChannelGetData(h, &sample, sizeof(sample));
+    REQUIRE(unlocked);
+    REQUIRE_FALSE(BASS_StreamFree(h));
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_HANDLE);
+}
+
+TEST_CASE("callback free joins an existing close request without waiting", "[lifetime][concurrency]")
+{
+    bass_test::Device device(0, kRate);
+    struct State { std::atomic<bool> entered{false}; bool sawClose{}, freed{}; } state;
+    auto proc = +[](HSTREAM h, void* buffer, DWORD length, void* user) -> DWORD {
+        auto& s = *static_cast<State*>(user);
+        s.entered = true;
+        // While open this operation cannot upgrade (NOTAVAIL). HANDLE
+        // means the foreign closer actually closed admission to the gate.
+        s.sawClose = fixtures::WaitFor([h] {
+            return !BASS_ChannelLock(h, TRUE) && BASS_ErrorGetCode() == BASS_ERROR_HANDLE;
+        }, 5000);
+        s.freed = BASS_StreamFree(h);
+        std::memset(buffer, 0, length);
+        return length;
+    };
+    auto h = BASS_StreamCreate(kRate, 1, BASS_STREAM_DECODE, proc, &state);
+    REQUIRE(h != 0);
+    std::thread reader([h] {
+        int16_t sample{};
+        BASS_ChannelGetData(h, &sample, sizeof(sample));
+    });
+    const bool entered = fixtures::WaitFor([&] { return state.entered.load(); }, 5000);
+    const bool freed = BASS_StreamFree(h);
+    reader.join();
+    REQUIRE(entered);
+    REQUIRE(freed);
+    REQUIRE(state.sawClose);
+    REQUIRE(state.freed);
+    REQUIRE_FALSE(BASS_StreamFree(h));
+}

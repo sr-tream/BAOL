@@ -1,0 +1,265 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 25,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "_base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "BAOL_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "_cross-base",
+            "hidden": true,
+            "inherits": "_base",
+            "cacheVariables": {
+                "BAOL_USE_SYSTEM_CURL": "OFF",
+                "BAOL_BUILD_TESTS": "OFF"
+            }
+        },
+        {
+            "name": "linux-native-debug",
+            "displayName": "Linux | Debug",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "linux-native",
+            "displayName": "Linux | RelWithDebInfo",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+            }
+        },
+        {
+            "name": "linux-native-clang",
+            "displayName": "Linux (clang) | RelWithDebInfo",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            }
+        },
+        {
+            "name": "linux-native-shared",
+            "displayName": "Linux | RelWithDebInfo (shared libBAOL)",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "BAOL_BUILD_SHARED": "ON"
+            }
+        },
+        {
+            "name": "linux-native-sanitize",
+            "displayName": "Linux | ASan + UBSan",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+                "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+            }
+        },
+        {
+            "name": "linux-native-tsan",
+            "displayName": "Linux | RelWithDebInfo (ThreadSanitizer)",
+            "inherits": "_base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -g",
+                "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -g",
+                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+                "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
+            }
+        },
+        {
+            "name": "windows-msvc-clang",
+            "displayName": "Windows (clang-cl + MSVC/SDK, /opt/msvc) | RelWithDebInfo",
+            "inherits": "_cross-base",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/windows-msvc-clang.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+            }
+        },
+        {
+            "name": "windows-msvc-clang-debug",
+            "displayName": "Windows (clang-cl + MSVC/SDK, /opt/msvc) | Debug",
+            "inherits": "windows-msvc-clang",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "windows-mingw-llvm",
+            "displayName": "Windows (llvm-mingw x86_64) | RelWithDebInfo",
+            "inherits": "_cross-base",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/windows-llvm-mingw.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+            }
+        },
+        {
+            "name": "windows-mingw-llvm-arm64",
+            "displayName": "Windows ARM64 (llvm-mingw, /opt/llvm-mingw) | RelWithDebInfo",
+            "inherits": "windows-mingw-llvm",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "BAOL_MINGW_TRIPLE": "aarch64-w64-mingw32"
+            }
+        },
+        {
+            "name": "windows-mingw-llvm-arm64-tests",
+            "displayName": "Windows ARM64 (llvm-mingw) | tests, for running on real hardware",
+            "inherits": "windows-mingw-llvm-arm64",
+            "cacheVariables": {
+                "BAOL_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "macos-cross-arm64-tests",
+            "displayName": "macOS arm64 cross | tests, for running on real hardware",
+            "inherits": "macos-cross-arm64",
+            "cacheVariables": {
+                "BAOL_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "windows-mingw-mxe-i686",
+            "displayName": "Windows (MXE i686 static.posix) | RelWithDebInfo",
+            "inherits": "_cross-base",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/windows-mingw-mxe.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+            }
+        },
+        {
+            "name": "macos-cross-arm64",
+            "displayName": "macOS arm64 (cross from Linux) | RelWithDebInfo",
+            "inherits": "_cross-base",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/macos-cross.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "BAOL_MACOS_ARCH": "arm64"
+            }
+        },
+        {
+            "name": "macos-cross-x86_64",
+            "displayName": "macOS x86_64 (cross from Linux) | RelWithDebInfo",
+            "inherits": "macos-cross-arm64",
+            "cacheVariables": {
+                "BAOL_MACOS_ARCH": "x86_64"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "linux-native-debug",
+            "configurePreset": "linux-native-debug"
+        },
+        {
+            "name": "linux-native",
+            "configurePreset": "linux-native"
+        },
+        {
+            "name": "linux-native-clang",
+            "configurePreset": "linux-native-clang"
+        },
+        {
+            "name": "linux-native-shared",
+            "configurePreset": "linux-native-shared"
+        },
+        {
+            "name": "linux-native-sanitize",
+            "configurePreset": "linux-native-sanitize"
+        },
+        {
+            "name": "linux-native-tsan",
+            "configurePreset": "linux-native-tsan"
+        },
+        {
+            "name": "windows-msvc-clang",
+            "configurePreset": "windows-msvc-clang"
+        },
+        {
+            "name": "windows-msvc-clang-debug",
+            "configurePreset": "windows-msvc-clang-debug"
+        },
+        {
+            "name": "windows-mingw-llvm",
+            "configurePreset": "windows-mingw-llvm"
+        },
+        {
+            "name": "windows-mingw-llvm-arm64",
+            "configurePreset": "windows-mingw-llvm-arm64"
+        },
+        {
+            "name": "windows-mingw-llvm-arm64-tests",
+            "configurePreset": "windows-mingw-llvm-arm64-tests"
+        },
+        {
+            "name": "macos-cross-arm64-tests",
+            "configurePreset": "macos-cross-arm64-tests"
+        },
+                                {
+            "name": "windows-mingw-mxe-i686",
+            "configurePreset": "windows-mingw-mxe-i686"
+        },
+        {
+            "name": "macos-cross-arm64",
+            "configurePreset": "macos-cross-arm64"
+        },
+        {
+            "name": "macos-cross-x86_64",
+            "configurePreset": "macos-cross-x86_64"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "linux-native",
+            "configurePreset": "linux-native",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "linux-native-shared",
+            "configurePreset": "linux-native-shared",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "linux-native-sanitize",
+            "configurePreset": "linux-native-sanitize",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "linux-native-tsan",
+            "configurePreset": "linux-native-tsan",
+            "output": {
+                "outputOnFailure": true
+            },
+            "environment": {
+                "TSAN_OPTIONS": "halt_on_error=0 second_deadlock_stack=1 history_size=7 suppressions=${sourceDir}/cmake/tsan.supp",
+                "ALSOFT_DRIVERS": "null"
+            }
+        }
+    ]
+}

@@ -1,0 +1,30 @@
+# ThreadSanitizer suppressions for BAOL.
+#
+# BAOL's own code must be race-free under TSan, so the suppression list is
+# deliberately narrow: only named third-party sites are suppressed, never whole
+# libraries whose frames can appear in a BAOL stack trace.
+#
+# The test preset also sets ALSOFT_DRIVERS=null, which keeps the run
+# deterministic and headless and keeps libpulse (not built with TSan, hence full
+# of false positives at the alcOpenDevice boundary) out of the picture.
+#
+# Usage:
+#   TSAN_OPTIONS=suppressions=cmake/tsan.supp ALSOFT_DRIVERS=null \
+#     ./build/linux-native-tsan/tests/baol_tests
+
+# OpenAL-Soft's own bookkeeping, reached from BAOL's feed thread but owned by
+# OpenAL-Soft:
+#   al/buffer.cpp  - buffer upload/allocation cache (LoadData)
+#   al/source.cpp  - the lock-free source queue: alSourceUnqueueBuffers may only
+#                    pop items the mixer already processed (BAOL unqueues exactly
+#                    what AL_BUFFERS_PROCESSED reports), and the remaining
+#                    interleaving with the mixer's relaxed atomic read of the
+#                    current item is OpenAL-Soft's protocol, not BAOL's.
+race:al/buffer.cpp
+race:al/source.cpp
+
+# Uninstrumented system audio libraries: TSan cannot observe their internal
+# synchronisation, so reports at their boundary are artefacts.
+called_from_lib:libpulse.so.0
+called_from_lib:libpulsecommon-17.0.so
+called_from_lib:libasound.so.2
