@@ -92,6 +92,13 @@ bool SetAttributeValue(Channel& channel, DWORD attrib, float value)
 extern "C"
 {
 #ifdef BAOL_TEST_PROBES
+    DWORD BASSDEF(BAOL_TestAlObject)(DWORD handle, BOOL nextBuffer)
+    {
+        auto c = baol::impl::FindChannel(handle);
+        if (!c) return 0;
+        std::lock_guard lock(c->mutex);
+        return nextBuffer ? (c->freeCount ? c->freeBuffers[c->freeCount - 1] : 0) : c->alSource;
+    }
     DWORD BASSDEF(BAOL_TestCost)(DWORD metric)
     {
         using namespace baol::impl;

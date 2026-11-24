@@ -102,6 +102,7 @@ struct DeviceOptions
     int index = -1;
     uint32_t frequency = 48000;
     uint32_t flags = 0;
+    void* alContext = nullptr; // borrowed ALCcontext*; overrides index and frequency
 };
 
 class Device
@@ -109,7 +110,8 @@ class Device
 public:
     explicit Device(const DeviceOptions& options = {})
     {
-        if (BASS_Init(options.index, options.frequency, options.flags, nullptr, nullptr) == FALSE)
+        if ((options.alContext ? BASS_BAOL_InitWithContext(options.alContext, options.flags)
+                               : BASS_Init(options.index, options.frequency, options.flags, nullptr, nullptr)) == FALSE)
         {
             detail::Throw("BASS_Init");
         }

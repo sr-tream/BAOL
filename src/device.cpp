@@ -230,25 +230,57 @@ bool DeviceImpl::Init(int device, DWORD freq, DWORD flags, const void* dsguid)
         alGetError();
     }
 
-    ALCint rate = 0;
-    alcGetIntegerv(_device, ALC_FREQUENCY, 1, &rate);
-    _freq = rate > 0 ? static_cast<DWORD>(rate) : (freq != 0 ? freq : 48000);
-    _deviceIndex = device;
-    _initFlags = flags;
-    _initialized = true;
-    _devicePaused = false;
-    _deviceStopped = false;
-    _listener.dirty = true;
-
+    ConfigureOpenedOutput(device, freq, flags);
     if (!_loopback)
     {
         _requestedRate = freq;
-        _reopenPending = false;
-        _reopenRetry = false;
         StartFeeder();
         if (watchDefault) StartOutputWatch(std::move(initialDefault));
     }
     return true;
+}
+
+void DeviceImpl::ConfigureOpenedOutput(int index, DWORD fallbackRate, DWORD flags)
+{
+    ALCint rate = 0;
+    alcGetIntegerv(_device, ALC_FREQUENCY, 1, &rate);
+    _freq = rate > 0 ? static_cast<DWORD>(rate) : (fallbackRate ? fallbackRate : 48000);
+    _deviceIndex = index;
+    _initFlags = flags;
+    _initialized = true;
+    _devicePaused = false;
+    _deviceStopped = false;
+    _listener.dirty = !_borrowed;
+    _reopenPending = false;
+    _reopenRetry = false;
+}
+
+bool DeviceImpl::InitWithContext(ALCcontext* context, DWORD flags)
+{
+    if (_initialized) return Fail(BASS_ERROR_ALREADY);
+    if (!context) return Fail(BASS_ERROR_ILLPARAM);
+    auto* device = alcGetContextsDevice(context);
+    if (!device) return Fail(BASS_ERROR_ILLPARAM);
+    if (!alcIsExtensionPresent(device, "ALC_EXT_direct_context") || !_direct.Load(device))
+        return Fail(BASS_ERROR_NOTAVAIL);
+
+    _context = context;
+    _device = device;
+    _borrowed = true;
+    _loopback = false;
+    ConfigureOpenedOutput(-1, 0, flags);
+    try
+    {
+        StartFeeder(); // never start the output watcher for a host-owned device
+        return true;
+    }
+    catch (const std::system_error&) { SetError(BASS_ERROR_CREATE); }
+    catch (const std::bad_alloc&) { SetError(BASS_ERROR_MEM); }
+    _initialized = false;
+    _device = nullptr;
+    _context = nullptr;
+    _borrowed = false;
+    return false;
 }
 
 DWORD DeviceImpl::RenderMix(void* buffer, DWORD frames)
@@ -304,7 +336,14 @@ void DeviceImpl::Free()
     }
 
     StopFeeder();
-    if (_context != nullptr)
+    if (_borrowed)
+    {
+        std::lock_guard lock(_alMutex);
+        _context = nullptr;
+        _device = nullptr;
+        _borrowed = false;
+    }
+    else if (_context != nullptr)
     {
         std::lock_guard lock(_alMutex);
         alcMakeContextCurrent(nullptr);
@@ -335,6 +374,11 @@ void DeviceImpl::ApplyListenerLocked()
 {
     if (!_initialized || _context == nullptr)
     {
+        return;
+    }
+    if (_borrowed)
+    {
+        _listener.dirty = false; // the host owns all context-wide listener state
         return;
     }
     MakeCurrent();
@@ -388,13 +432,13 @@ void DeviceImpl::SetDevicePaused(bool paused)
         AlLock lock(*this);
         if (paused)
         {
-            alSourcePause(channel->alSource);
+            lock.SourcePause(channel->alSource);
         }
         else if (channel->state == BASS_ACTIVE_PLAYING)
         {
-            alSourcePlay(channel->alSource);
+            lock.SourcePlay(channel->alSource);
         }
-        alGetError();
+        lock.GetError();
     }
 }
 
@@ -420,19 +464,19 @@ void DeviceImpl::SetDeviceStopped(bool stopped)
         AlLock lock(*this);
         if (stopped)
         {
-            alSourceStop(channel->alSource);
+            lock.SourceStop(channel->alSource);
         }
         else if (channel->state == BASS_ACTIVE_PLAYING)
         {
-            alSourcePlay(channel->alSource);
+            lock.SourcePlay(channel->alSource);
         }
-        alGetError();
+        lock.GetError();
     }
 }
 
 AlLock::AlLock(DeviceImpl& device) : _device(device), _lock(device.AlMutex())
 {
-    _device.MakeCurrent();
+    if (!_device._borrowed) _device.MakeCurrent();
 }
 
 AlLock::~AlLock() = default;
@@ -638,6 +682,10 @@ BASS_3DVECTOR ToBass(const Vec3& v)
 
 extern "C"
 {
+    BOOL BASSDEF(BASS_BAOL_InitWithContext)(void* context, DWORD flags)
+    {
+        return DeviceImpl::Instance().InitWithContext(static_cast<ALCcontext*>(context), flags);
+    }
 #ifdef BAOL_TEST_PROBES
     void BASSDEF(BAOL_TestDefaultOutput)(const char* observed)
     {

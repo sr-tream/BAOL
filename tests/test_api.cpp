@@ -1,5 +1,8 @@
 // Device, configuration, error handling and enumeration.
+#include <array>
 #include <atomic>
+#include <AL/al.h>
+#include <AL/alc.h>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -112,6 +115,123 @@ extern "C" void BASSDEF(BAOL_TestDefaultOutput)(const char*);
 extern "C" DWORD BASSDEF(BAOL_TestOutputWatchCount)(BOOL);
 extern "C" void BASSDEF(BAOL_TestDisconnectOnce)();
 extern "C" BOOL BASSDEF(BAOL_TestCanWatchOutput)();
+extern "C" DWORD BASSDEF(BAOL_TestAlObject)(DWORD, BOOL);
+
+TEST_CASE("borrowed output preserves host context and never starts a watcher", "[api][external-context]")
+{
+    REQUIRE_FALSE(BASS_BAOL_InitWithContext(nullptr, 0));
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    struct Host {
+        ALCdevice* device = alcOpenDevice(nullptr);
+        ALCcontext* external = device ? alcCreateContext(device, nullptr) : nullptr;
+        ALCcontext* other = device ? alcCreateContext(device, nullptr) : nullptr;
+        bool attached = false;
+        ~Host() {
+            if (attached) BASS_Free();
+            alcMakeContextCurrent(nullptr);
+            if (other) alcDestroyContext(other);
+            if (external) alcDestroyContext(external);
+            if (device) alcCloseDevice(device);
+        }
+    } host;
+    REQUIRE(host.external);
+    REQUIRE(host.other);
+    using SetThread = ALCboolean (ALC_APIENTRY*)(ALCcontext*);
+    using GetThread = ALCcontext* (ALC_APIENTRY*)();
+    auto set = reinterpret_cast<SetThread>(alcGetProcAddress(host.device, "alcSetThreadContext"));
+    auto get = reinterpret_cast<GetThread>(alcGetProcAddress(host.device, "alcGetThreadContext"));
+    if (!alcIsExtensionPresent(host.device, "ALC_EXT_direct_context"))
+    {
+        REQUIRE_FALSE(BASS_BAOL_InitWithContext(host.external, 0));
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_NOTAVAIL);
+        return;
+    }
+    struct RestoreThread {
+        SetThread set;
+        ALCcontext* saved;
+        ~RestoreThread() { if (set) set(saved); }
+    } restore{set, get ? get() : nullptr};
+    if (set) REQUIRE(set(nullptr));
+    REQUIRE(alcMakeContextCurrent(host.external));
+    ALuint source = 0;
+    alGenSources(1, &source);
+    REQUIRE(source);
+    alListenerf(AL_GAIN, 0.375f);
+    REQUIRE(alcMakeContextCurrent(host.other));
+    auto starts = BAOL_TestOutputWatchCount(FALSE);
+    REQUIRE(BASS_BAOL_InitWithContext(host.external, 0));
+    host.attached = true;
+    REQUIRE(BAOL_TestOutputWatchCount(FALSE) == starts);
+    REQUIRE(alcGetCurrentContext() == host.other);
+    if (get) REQUIRE(get() == nullptr);
+    if (set) REQUIRE(set(host.other));
+    REQUIRE_FALSE(BASS_BAOL_InitWithContext(host.external, 0));
+    REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_ALREADY);
+    auto h = BASS_StreamCreate(44100, 1, 0, STREAMPROC_PUSH, nullptr);
+    REQUIRE(h);
+    REQUIRE(BASS_ChannelLock(h, TRUE));
+    REQUIRE(BASS_ChannelPlay(h, FALSE));
+    const auto baolSource = BAOL_TestAlObject(h, FALSE);
+    const auto nextBuffer = BAOL_TestAlObject(h, TRUE);
+    REQUIRE(baolSource);
+    REQUIRE(nextBuffer);
+    REQUIRE_FALSE(alIsSource(baolSource)); // other context has no such source
+    if (set) REQUIRE(set(nullptr));
+    REQUIRE(alcMakeContextCurrent(host.external));
+    REQUIRE(alIsSource(baolSource));
+
+    // Force one real upload failure: AL refuses to rewrite an attached buffer.
+    int16_t silence = 0;
+    alBufferData(nextBuffer, AL_FORMAT_MONO16, &silence, sizeof(silence), 44100);
+    alSourcei(source, AL_BUFFER, static_cast<ALint>(nextBuffer));
+    REQUIRE(alGetError() == AL_NO_ERROR);
+    std::array<int16_t, 220> shortBlock{};
+    REQUIRE(BASS_StreamPutData(h, shortBlock.data(), sizeof(shortBlock)) == sizeof(shortBlock));
+    REQUIRE(BASS_ChannelUpdate(h, 0));
+    ALint queued = -1;
+    alGetSourcei(baolSource, AL_BUFFERS_QUEUED, &queued);
+    REQUIRE(queued == 0);
+    REQUIRE(BASS_ChannelGetData(h, nullptr, BASS_DATA_AVAILABLE) == sizeof(shortBlock));
+    alSourcei(source, AL_BUFFER, 0);
+    alSourcei(0, AL_BUFFER, 0); // leave a stale host error before the retry
+    REQUIRE(BASS_ChannelUpdate(h, 0));
+    alGetSourcei(baolSource, AL_BUFFERS_QUEUED, &queued);
+    REQUIRE(queued == 1);
+    // Freeze the AL cursor inside this buffer while the feeder is excluded.
+    alSourcePlay(baolSource);
+    alSourcePause(baolSource);
+    alSourcei(baolSource, AL_SAMPLE_OFFSET, 80);
+    REQUIRE(alGetError() == AL_NO_ERROR);
+    const auto offset = BASS_ChannelGetPosition(h, BASS_POS_BYTE);
+    REQUIRE(offset > 0);
+    REQUIRE(offset != static_cast<QWORD>(-1));
+    alSourcei(0, AL_BUFFER, 0);
+    REQUIRE(BASS_ChannelGetPosition(h, BASS_POS_BYTE) == offset);
+    REQUIRE(alcMakeContextCurrent(host.other));
+    if (set) REQUIRE(set(host.other));
+    std::vector<int16_t> pcm(44100, 1);
+    REQUIRE(BASS_StreamPutData(h, pcm.data(), 88200) == 88200);
+    REQUIRE(BASS_ChannelLock(h, FALSE));
+    REQUIRE(fixtures::WaitFor([h] {
+        auto pos = BASS_ChannelGetPosition(h, BASS_POS_BYTE);
+        return pos != static_cast<QWORD>(-1) && pos > 30000;
+    }));
+    BASS_Apply3D();
+    REQUIRE(alcGetCurrentContext() == host.other);
+    REQUIRE(BASS_Free());
+    host.attached = false;
+    if (get && set) REQUIRE(get() == host.other);
+    if (set) REQUIRE(set(nullptr));
+    REQUIRE(alcGetCurrentContext() == host.other);
+    REQUIRE(alcMakeContextCurrent(host.external));
+    REQUIRE(alIsSource(source));
+    REQUIRE_FALSE(alIsSource(baolSource));
+    REQUIRE_FALSE(alIsBuffer(nextBuffer));
+    ALfloat gain{};
+    alGetListenerf(AL_GAIN, &gain);
+    REQUIRE(gain == 0.375f);
+    alDeleteSources(1, &source);
+}
 
 TEST_CASE("default output monitor reopens in place only for unpinned output", "[api][output-watch]")
 {

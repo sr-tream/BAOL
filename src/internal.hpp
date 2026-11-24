@@ -305,12 +305,38 @@ void DrainCallbacks();
 // ---------------------------------------------------------------------------
 // Device
 // ---------------------------------------------------------------------------
+// ALC_EXT_direct_context entry points have the ordinary AL signature with
+// one leading ALCcontext*. Derive types from the installed AL headers, even
+// if those headers predate the extension.
+template<class R, class... A>
+auto DirectSignature(R (AL_APIENTRY *)(A...)) -> R (AL_APIENTRY *)(ALCcontext*, A...);
+#define BAOL_SOURCE_OPS(X) X(GetError) X(GenSources) X(DeleteSources) X(GenBuffers) \
+    X(DeleteBuffers) X(Sourcei) X(Sourcef) X(Source3f) X(SourcePlay) X(SourcePause) \
+    X(SourceStop) X(GetSourcei) X(GetSourcef) X(BufferData) X(SourceQueueBuffers) X(SourceUnqueueBuffers)
+struct DirectAl
+{
+#define BAOL_DECLARE(name) decltype(DirectSignature(&al##name)) name{};
+    BAOL_SOURCE_OPS(BAOL_DECLARE)
+#undef BAOL_DECLARE
+    bool Load(ALCdevice* device)
+    {
+        using Lookup = ALCvoid* (ALC_APIENTRY *)(ALCdevice*, const ALCchar*);
+        auto lookup = reinterpret_cast<Lookup>(alcGetProcAddress(device, "alcGetProcAddress2"));
+        if (!lookup) return false;
+#define BAOL_LOAD(name) name = reinterpret_cast<decltype(name)>(lookup(device, "al" #name "Direct")); if (!name) return false;
+        BAOL_SOURCE_OPS(BAOL_LOAD)
+#undef BAOL_LOAD
+        return true;
+    }
+};
+
 class DeviceImpl
 {
 public:
     static DeviceImpl& Instance();
 
     bool Init(int device, DWORD freq, DWORD flags, const void* dsguid);
+    bool InitWithContext(ALCcontext* context, DWORD flags);
     void Free();
 
     bool Initialized() const { return _initialized; }
@@ -338,6 +364,10 @@ public:
     std::atomic<DWORD> _freq{48000};
 
 private:
+    friend class AlLock;
+    DirectAl _direct{};
+    bool _borrowed = false;
+    void ConfigureOpenedOutput(int index, DWORD fallbackRate, DWORD flags);
     void FeederLoop();
     void StartFeeder();
     void StopFeeder();
@@ -391,6 +421,12 @@ class AlLock
 public:
     explicit AlLock(DeviceImpl& device);
     ~AlLock();
+#define BAOL_CALL(name) template<class... A> auto name(A... args) const { \
+    if (_device._borrowed) return _device._direct.name(_device._context, args...); \
+    return al##name(args...); }
+    BAOL_SOURCE_OPS(BAOL_CALL)
+#undef BAOL_CALL
+#undef BAOL_SOURCE_OPS
 
     AlLock(const AlLock&) = delete;
     AlLock& operator=(const AlLock&) = delete;
@@ -491,6 +527,7 @@ public:
     std::array<size_t, kMaxAlBuffers> queuedFrames{};
     size_t queueHead = 0;
     size_t queuedBuffers = 0;
+    size_t pendingUpload = 0; // processed frames in scratchInt16 awaiting a successful queue
     std::atomic<size_t> chunkFrames{1024};
     size_t targetBuffers = 4;
     uint64_t framesPlayed = 0;

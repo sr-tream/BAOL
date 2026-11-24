@@ -92,14 +92,14 @@ Verified build matrix (Linux host):
 
 | target | status |
 |---|---|
-| Linux x86_64 (GCC, Ninja) | 79 cases; capture integration requires an input device and is skipped with the TSan null driver |
+| Linux x86_64 (GCC, Ninja) | 80 cases; capture integration requires an input device and is skipped with the TSan null driver |
 | Linux x86_64, shared `libBAOL.so` | builds, tests pass, 83 exported `BASS_*` symbols (82 BASS + the BAOL render extension) |
 | Windows x64, clang-cl + MSVC 14.52 + SDK 10.0.26100 (`/opt/msvc`) | `BAOL.lib` (pe-x86-64) |
 | Windows x86_64, llvm-mingw (`/opt/llvm-mingw`) | `libBAOL.a` (pe-x86-64) |
 | Windows i686, MXE (`/mxe`, GCC) | `libBAOL.a` (pe-i386) |
 | macOS arm64 / x86_64, cross with SDK + `ld64.lld` | `libBAOL.a` (mach-o arm64 / x86-64) |
-| Windows 11 ARM64 (real hardware, llvm-mingw) | 77 pass, 2 capture cases skipped with the null driver |
-| macOS 27.2 arm64 (real hardware, Apple Silicon) | 77 pass, 2 capture cases skipped with the null driver |
+| Windows 11 ARM64 (real hardware, llvm-mingw) | 78 pass, 2 capture cases skipped with the null driver |
+| macOS 27.2 arm64 (real hardware, Apple Silicon) | 78 pass, 2 capture cases skipped with the null driver |
 
 Cross builds do not run tests (there is no target execution environment); only
 the library target is built there (`BAOL_BUILD_TESTS=OFF` in the presets).
@@ -238,6 +238,25 @@ either impossible or where BASS's documentation leaves a choice.
   (`BASS_CONFIG_BAOL_FOLLOW_DEFAULT` remains an output-only alias).
   Explicit indices, forced device names and offline loopback do not start it.
   Changing the option later affects the next initialization, not the current one.
+* **Use a host OpenAL playback context.** Instead of `BASS_Init`, call
+  `BASS_BAOL_InitWithContext(existingAlcContext, flags)` (C++:
+  `baol::DeviceOptions::alContext`). BAOL creates its own sources and buffers,
+  but does not create, reopen, close or destroy the host's device or context.
+  No output watcher is created, regardless of `BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT`;
+  microphone tracking is independent. The host selects the device and mix rate
+  and controls the listener, distance model and Doppler settings. `BASS_Apply3D`
+  does not overwrite that shared listener. BAOL addresses the context directly,
+  without altering global or thread-local bindings. This requires
+  `ALC_EXT_direct_context` (available in the bundled OpenAL Soft); otherwise initialization fails
+  with `BASS_ERROR_NOTAVAIL`.
+
+  Keep both objects alive until `BASS_Free` returns. Host and BAOL must use the
+  **same OpenAL library instance**: a context from a separate statically linked
+  copy is not interchangeable. For a shared BAOL and a host that already loads
+  a shared OpenAL Soft, build BAOL with `BAOL_USE_SYSTEM_OPENAL=ON` and link
+  both to that same runtime.
+  Check errors from your own AL calls before calling BAOL on the same thread:
+  BAOL consumes pending AL errors when checking its operations on this context.
 * **Follow the default microphone independently.** `BASS_RecordInit(-1)` starts
   a low-priority input observer shared by recording streams. Every two seconds
   it refreshes the backend's default capture name. An active capture worker opens
@@ -455,7 +474,7 @@ sensible reference output to match. BAOL implements the documented, stable
 
 ## Tests
 
-79 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
+80 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
 and against the shared `libBAOL.so`):
 
 ```bash

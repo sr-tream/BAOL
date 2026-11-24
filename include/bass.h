@@ -605,6 +605,10 @@ BOOL BASSDEF(BASS_ChannelRemoveFX)(DWORD handle, HFX fx);
    BASS_Init; intended for offline render tests and headless mixing. */
 DWORD BASSDEF(BASS_BAOL_RenderMix)(void* buffer, DWORD frames);
 
+/* Borrow a live playback ALCcontext* from the same OpenAL implementation.
+   The caller keeps it and its device alive through BASS_Free. */
+BOOL BASSDEF(BASS_BAOL_InitWithContext)(void* context, DWORD flags);
+
 /* Effects */
 BOOL BASSDEF(BASS_FXSetParameters)(HFX handle, const void* params);
 BOOL BASSDEF(BASS_FXGetParameters)(HFX handle, void* params);

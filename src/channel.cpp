@@ -116,7 +116,7 @@ void Channel::FinishClose()
         {
             alSource = 0;
             ownedBuffers = freeCount = queueHead = 0;
-            queuedBuffers = 0;
+            queuedBuffers = pendingUpload = 0;
         }
         for (const auto& sync : syncs)
         {
@@ -165,30 +165,31 @@ bool Channel::CreateAlSource()
 
     {
         AlLock alLock(device);
-        alGenSources(1, &alSource);
-        if (alSource == 0 || alGetError() != AL_NO_ERROR)
+        alLock.GetError();
+        alLock.GenSources(1, &alSource);
+        if (alSource == 0 || alLock.GetError() != AL_NO_ERROR)
         {
             alSource = 0;
             return Fail(BASS_ERROR_MEM);
         }
 
         alBuffers.fill(0);
-        alGenBuffers(static_cast<ALsizei>(alBuffers.size()), alBuffers.data());
-        if (alGetError() != AL_NO_ERROR)
+        alLock.GenBuffers(static_cast<ALsizei>(alBuffers.size()), alBuffers.data());
+        if (alLock.GetError() != AL_NO_ERROR)
         {
-            alDeleteSources(1, &alSource);
+            alLock.DeleteSources(1, &alSource);
             alSource = 0;
             return Fail(BASS_ERROR_MEM);
         }
         ownedBuffers = alBuffers.size();
 
-        alSourcei(alSource, AL_SOURCE_RELATIVE, AL_TRUE);
-        alSourcef(alSource, AL_ROLLOFF_FACTOR, 0.0f);
-        alGetError();
+        alLock.Sourcei(alSource, AL_SOURCE_RELATIVE, AL_TRUE);
+        alLock.Sourcef(alSource, AL_ROLLOFF_FACTOR, 0.0f);
+        alLock.GetError();
         freeBuffers = alBuffers;
         freeCount = ownedBuffers;
         queueHead = 0;
-        queuedBuffers = 0;
+        queuedBuffers = pendingUpload = 0;
     }
 
     for (ALuint buffer : alBuffers)
@@ -211,7 +212,7 @@ void Channel::DestroyAlObjects()
     {
         alSource = 0;
         ownedBuffers = freeCount = queueHead = 0;
-        queuedBuffers = 0;
+        queuedBuffers = pendingUpload = 0;
         return;
     }
     AlLock alLock(device);
@@ -222,18 +223,18 @@ void Channel::DestroyAlObjects()
         // alSourceStop there can still be unprocessed ones - OpenAL-Soft's mixer
         // would read the queue entry while this thread frees it. Deleting the
         // source drops its whole queue atomically from the mixer's point of view.
-        alSourceStop(alSource);
-        alDeleteSources(1, &alSource);
+        alLock.SourceStop(alSource);
+        alLock.DeleteSources(1, &alSource);
         alSource = 0;
     }
     if (ownedBuffers)
     {
-        alDeleteBuffers(static_cast<ALsizei>(ownedBuffers), alBuffers.data());
+        alLock.DeleteBuffers(static_cast<ALsizei>(ownedBuffers), alBuffers.data());
         ownedBuffers = 0;
     }
-    alGetError();
+    alLock.GetError();
     freeCount = queueHead = 0;
-    queuedBuffers = 0;
+    queuedBuffers = pendingUpload = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -511,15 +512,15 @@ void Channel::ApplyAlState()
         {
             return;
         }
-        alSourcef(alSource, AL_GAIN, gain);
+        alLock.Sourcef(alSource, AL_GAIN, gain);
         if (playbackRate > 0.0f && freq > 0)
         {
             // BASS_ATTRIB_FREQ: resampling playback rate (pitch) adjustment.
-            alSourcef(alSource, AL_PITCH, std::clamp(playbackRate / static_cast<float>(freq), 0.1f, 8.0f));
+            alLock.Sourcef(alSource, AL_PITCH, std::clamp(playbackRate / static_cast<float>(freq), 0.1f, 8.0f));
         }
         else
         {
-            alSourcef(alSource, AL_PITCH, 1.0f);
+            alLock.Sourcef(alSource, AL_PITCH, 1.0f);
         }
 
         if (is3D && mode3D != BASS_3DMODE_OFF)
@@ -531,46 +532,46 @@ void Channel::ApplyAlState()
             BassToAl3(orient3D, dir);
             BassToAl3(vel3D, vel);
 
-            alSourcei(alSource, AL_SOURCE_RELATIVE, mode3D == BASS_3DMODE_RELATIVE ? AL_TRUE : AL_FALSE);
-            alSource3f(alSource, AL_POSITION, pos[0], pos[1], pos[2]);
+            alLock.Sourcei(alSource, AL_SOURCE_RELATIVE, mode3D == BASS_3DMODE_RELATIVE ? AL_TRUE : AL_FALSE);
+            alLock.Source3f(alSource, AL_POSITION, pos[0], pos[1], pos[2]);
             if (has3DOrient)
             {
-                alSource3f(alSource, AL_DIRECTION, dir[0], dir[1], dir[2]);
+                alLock.Source3f(alSource, AL_DIRECTION, dir[0], dir[1], dir[2]);
             }
             if (has3DVel)
             {
-                alSource3f(alSource, AL_VELOCITY, vel[0], vel[1], vel[2]);
+                alLock.Source3f(alSource, AL_VELOCITY, vel[0], vel[1], vel[2]);
             }
 
             const auto& listener = device.Listener();
             if (maxDist > 0.0f)
             {
-                alSourcef(alSource, AL_MAX_DISTANCE, maxDist * listener.distFactor);
+                alLock.Sourcef(alSource, AL_MAX_DISTANCE, maxDist * listener.distFactor);
             }
             if (minDist > 0.0f)
             {
-                alSourcef(alSource, AL_REFERENCE_DISTANCE, minDist * listener.distFactor);
+                alLock.Sourcef(alSource, AL_REFERENCE_DISTANCE, minDist * listener.distFactor);
             }
-            alSourcef(alSource, AL_ROLLOFF_FACTOR, std::max(0.0f, listener.rolloffFactor));
+            alLock.Sourcef(alSource, AL_ROLLOFF_FACTOR, std::max(0.0f, listener.rolloffFactor));
             // BASS: iangle/oangle == 0 means "no projection cone" (the source is
             // heard equally from every direction, outvol is not applied). OpenAL
             // would instead treat a 0/0 cone as "outside the cone everywhere",
             // so both angles are widened to 360 in that case.
             const bool hasCone = iAngle > 0 || oAngle > 0;
-            alSourcef(alSource, AL_CONE_INNER_ANGLE, hasCone ? static_cast<float>(std::clamp(iAngle, 0, 360)) : 360.0f);
-            alSourcef(alSource, AL_CONE_OUTER_ANGLE, hasCone ? static_cast<float>(std::clamp(oAngle, 0, 360)) : 360.0f);
-            alSourcef(alSource, AL_CONE_OUTER_GAIN, hasCone ? std::clamp(outVol, 0.0f, 1.0f) : 1.0f);
+            alLock.Sourcef(alSource, AL_CONE_INNER_ANGLE, hasCone ? static_cast<float>(std::clamp(iAngle, 0, 360)) : 360.0f);
+            alLock.Sourcef(alSource, AL_CONE_OUTER_ANGLE, hasCone ? static_cast<float>(std::clamp(oAngle, 0, 360)) : 360.0f);
+            alLock.Sourcef(alSource, AL_CONE_OUTER_GAIN, hasCone ? std::clamp(outVol, 0.0f, 1.0f) : 1.0f);
         }
         else
         {
             // 2D channel: pan through a source-relative position, with no
             // distance attenuation. pan = -1 is hard left, +1 hard right.
-            alSourcei(alSource, AL_SOURCE_RELATIVE, AL_TRUE);
-            alSource3f(alSource, AL_POSITION, std::clamp(pan, -1.0f, 1.0f) * 2.0f, 0.0f, -1.0f);
-            alSource3f(alSource, AL_VELOCITY, 0.0f, 0.0f, 0.0f);
-            alSourcef(alSource, AL_ROLLOFF_FACTOR, 0.0f);
+            alLock.Sourcei(alSource, AL_SOURCE_RELATIVE, AL_TRUE);
+            alLock.Source3f(alSource, AL_POSITION, std::clamp(pan, -1.0f, 1.0f) * 2.0f, 0.0f, -1.0f);
+            alLock.Source3f(alSource, AL_VELOCITY, 0.0f, 0.0f, 0.0f);
+            alLock.Sourcef(alSource, AL_ROLLOFF_FACTOR, 0.0f);
         }
-        alGetError();
+        alLock.GetError();
     }
 }
 
@@ -642,7 +643,7 @@ bool Channel::Play(bool restart)
         if (!device.DevicePaused() && !device.DeviceStopped())
         {
             AlLock alLock(device);
-            alSourcePlay(alSource);
+            alLock.SourcePlay(alSource);
         }
         return true;
     }
@@ -683,7 +684,7 @@ bool Channel::Pause()
     if (alSource != 0)
     {
         AlLock alLock(device);
-        alSourcePause(alSource);
+        alLock.SourcePause(alSource);
     }
     state = BASS_ACTIVE_PAUSED;
     return true;
@@ -706,19 +707,19 @@ bool Channel::Stop()
     if (alSource != 0)
     {
         AlLock alLock(device);
-        alSourceStop(alSource);
+        alLock.SourceStop(alSource);
         ALint queued = 0;
-        alGetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
+        alLock.GetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
         while (queued-- > 0)
         {
             ALuint buffer = 0;
-            alSourceUnqueueBuffers(alSource, 1, &buffer);
+            alLock.SourceUnqueueBuffers(alSource, 1, &buffer);
         }
     }
     freeBuffers = alBuffers;
     freeCount = ownedBuffers;
     queueHead = 0;
-    queuedBuffers = 0;
+    queuedBuffers = pendingUpload = 0;
     state = BASS_ACTIVE_STOPPED;
     seekGeneration.fetch_add(1);
     if (decoder)
@@ -805,11 +806,11 @@ void Channel::ServiceAudio(bool background)
     {
         AlLock alLock(device);
         ALint processed = 0;
-        alGetSourcei(alSource, AL_BUFFERS_PROCESSED, &processed);
+        alLock.GetSourcei(alSource, AL_BUFFERS_PROCESSED, &processed);
         while (processed-- > 0)
         {
             ALuint buffer = 0;
-            alSourceUnqueueBuffers(alSource, 1, &buffer);
+            alLock.SourceUnqueueBuffers(alSource, 1, &buffer);
             if (buffer == 0) break;
             if (freeCount < ownedBuffers)
             {
@@ -836,46 +837,43 @@ void Channel::ServiceAudio(bool background)
     const size_t chunk = chunkFrames.load();
     while (queuedBuffers < targetBuffers && freeCount)
     {
-        const size_t got = RingTake(scratchFloat.data(), chunk);
-        if (got == 0)
-        {
-            break;
-        }
-        ApplyFx(scratchFloat.data(), got);
         // A centred mono source loses 4.5 dB to OpenAL's pan law, while BASS
         // plays a mono stream at full level in both channels. Non-3D channels are
         // therefore duplicated to stereo (3D ones must stay mono for OpenAL to
         // spatialise them).
         const bool duplicateMono = chans == 1 && !is3D;
-        ALenum format = AL_FORMAT_STEREO16;
-        if (duplicateMono)
+        const ALenum format = duplicateMono || !AlFormatFor(chans) ? AL_FORMAT_STEREO16 : AlFormatFor(chans);
+        if (!pendingUpload)
         {
-            ConvertMonoToStereoAl(scratchFloat.data(), got, scratchInt16);
-        }
-        else
-        {
-            ConvertToAl(scratchFloat.data(), got, chans, scratchInt16);
-            format = AlFormatFor(chans) != 0 ? AlFormatFor(chans) : AL_FORMAT_STEREO16;
+            pendingUpload = RingTake(scratchFloat.data(), chunk);
+            if (!pendingUpload) break;
+            ApplyFx(scratchFloat.data(), pendingUpload);
+            if (duplicateMono) ConvertMonoToStereoAl(scratchFloat.data(), pendingUpload, scratchInt16);
+            else ConvertToAl(scratchFloat.data(), pendingUpload, chans, scratchInt16);
         }
 
         const ALuint buffer = freeBuffers[freeCount - 1];
         bool ok = false;
         {
             AlLock alLock(device);
-            alBufferData(buffer, format, scratchInt16.data(),
+            alLock.GetError(); // isolate upload/queue from prior host calls
+            alLock.BufferData(buffer, format, scratchInt16.data(),
                          static_cast<ALsizei>(scratchInt16.size() * sizeof(int16_t)),
                          static_cast<ALsizei>(freq));
-            alSourceQueueBuffers(alSource, 1, &buffer);
-            ok = alGetError() == AL_NO_ERROR;
+            if (alLock.GetError() == AL_NO_ERROR)
+            {
+                alLock.SourceQueueBuffers(alSource, 1, &buffer);
+                ok = alLock.GetError() == AL_NO_ERROR;
+            }
         }
         if (!ok)
         {
-            RingPush(scratchFloat.data(), got);  // put the audio back, retry next tick
             break;
         }
         --freeCount;
-        queuedFrames[(queueHead + queuedBuffers) % kMaxAlBuffers] = got;
-        framesFed += got;
+        queuedFrames[(queueHead + queuedBuffers) % kMaxAlBuffers] = pendingUpload;
+        framesFed += pendingUpload;
+        pendingUpload = 0;
         ++queuedBuffers;
         queued = true;
     }
@@ -896,18 +894,18 @@ void Channel::ServiceAudio(bool background)
         // must make sure the OpenAL source is actually running.
         AlLock alLock(device);
         ALint alState = AL_STOPPED;
-        alGetSourcei(alSource, AL_SOURCE_STATE, &alState);
+        alLock.GetSourcei(alSource, AL_SOURCE_STATE, &alState);
         if (alState != AL_PLAYING)
         {
-            alSourcePlay(alSource);
+            alLock.SourcePlay(alSource);
         }
     }
 
-    if (sourceEnded && RingAvailable() == 0 && queuedBuffers == 0)
+    if (sourceEnded && RingAvailable() == 0 && queuedBuffers == 0 && !pendingUpload)
     {
         {
             AlLock alLock(device);
-            alSourceStop(alSource);
+            alLock.SourceStop(alSource);
         }
         state = BASS_ACTIVE_STOPPED;
         if (lengthKnown)
@@ -944,7 +942,7 @@ size_t Channel::BufferedFrames()
     // could move frames from the ring into the AL queue between both reads and
     // a caller bounding its latency would see neither of them.
     std::lock_guard<decltype(mutex)> lock(mutex);
-    size_t total = 0;
+    size_t total = pendingUpload;
     for (size_t i = 0; i < queuedBuffers; ++i)
     {
         total += queuedFrames[(queueHead + i) % kMaxAlBuffers];
@@ -1043,8 +1041,9 @@ uint64_t Channel::PositionBytes()
         {
             AlLock alLock(device);
             ALfloat seconds = 0.0f;
-            alGetSourcef(alSource, AL_SEC_OFFSET, &seconds);
-            if (alGetError() == AL_NO_ERROR && seconds > 0.0f)
+            alLock.GetError();
+            alLock.GetSourcef(alSource, AL_SEC_OFFSET, &seconds);
+            if (alLock.GetError() == AL_NO_ERROR && seconds > 0.0f)
             {
                 const auto offset = static_cast<uint64_t>(seconds * static_cast<float>(freq));
                 frames += std::min<uint64_t>(offset, static_cast<uint64_t>(chunkFrames.load()));
@@ -1087,19 +1086,19 @@ bool Channel::SetPositionBytes(uint64_t bytes, bool flush)
     if (alSource != 0)
     {
         AlLock alLock(device);
-        alSourceStop(alSource);
+        alLock.SourceStop(alSource);
         ALint queued = 0;
-        alGetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
+        alLock.GetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
         while (queued-- > 0)
         {
             ALuint buffer = 0;
-            alSourceUnqueueBuffers(alSource, 1, &buffer);
+            alLock.SourceUnqueueBuffers(alSource, 1, &buffer);
         }
     }
     freeBuffers = alBuffers;
     freeCount = ownedBuffers;
     queueHead = 0;
-    queuedBuffers = 0;
+    queuedBuffers = pendingUpload = 0;
     RingClear();
 
     seekGeneration.fetch_add(1);
