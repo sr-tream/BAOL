@@ -237,6 +237,7 @@ bool DeviceImpl::Init(int device, DWORD freq, DWORD flags, const void* dsguid)
         StartFeeder();
         if (watchDefault) StartOutputWatch(std::move(initialDefault));
     }
+    Registry::Instance().OpenPlayback();
     return true;
 }
 
@@ -272,6 +273,7 @@ bool DeviceImpl::InitWithContext(ALCcontext* context, DWORD flags)
     try
     {
         StartFeeder(); // never start the output watcher for a host-owned device
+        Registry::Instance().OpenPlayback();
         return true;
     }
     catch (const std::system_error&) { SetError(BASS_ERROR_CREATE); }
@@ -324,7 +326,7 @@ void DeviceImpl::Free()
     StopOutputWatch();
 
     // Close every channel before dropping the context.
-    auto channels = Registry::Instance().Snapshot();
+    auto channels = Registry::Instance().ClosePlayback();
     for (const auto& channel : channels)
     {
         if (channel)
@@ -434,7 +436,7 @@ void DeviceImpl::SetDevicePaused(bool paused)
         {
             lock.SourcePause(channel->alSource);
         }
-        else if (channel->state == BASS_ACTIVE_PLAYING)
+        else if (channel->state == BASS_ACTIVE_PLAYING && !channel->networkSeek)
         {
             lock.SourcePlay(channel->alSource);
         }
@@ -466,7 +468,7 @@ void DeviceImpl::SetDeviceStopped(bool stopped)
         {
             lock.SourceStop(channel->alSource);
         }
-        else if (channel->state == BASS_ACTIVE_PLAYING)
+        else if (channel->state == BASS_ACTIVE_PLAYING && !channel->networkSeek)
         {
             lock.SourcePlay(channel->alSource);
         }
@@ -627,6 +629,7 @@ void DeviceImpl::FeederLoop()
 
         if (_devicePaused.load() || _deviceStopped.load())
         {
+            DrainCallbacks();
             continue;
         }
 
@@ -798,6 +801,9 @@ extern "C"
 
     BOOL BASSDEF(BASS_Free)(void)
     {
+        // Teardown joins the feeder and drains channel operations, including
+        // the one that is currently dispatching a callback on this thread.
+        if (ChannelOp::Active() || CurrentDownloadCallback()) return Fail(BASS_ERROR_BUSY);
         if (!DeviceImpl::Instance().Initialized())
         {
             return Fail(BASS_ERROR_INIT);

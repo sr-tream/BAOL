@@ -99,6 +99,16 @@ extern "C"
         std::lock_guard lock(c->mutex);
         return nextBuffer ? (c->freeCount ? c->freeBuffers[c->freeCount - 1] : 0) : c->alSource;
     }
+    BOOL BASSDEF(BAOL_TestNetworkSeekInFlight)(DWORD handle)
+    {
+        auto channel = baol::impl::FindChannel(handle);
+        return channel && channel->networkSeekInFlight;
+    }
+    BOOL BASSDEF(BAOL_TestSourceEnded)(DWORD handle)
+    {
+        auto channel = baol::impl::FindChannel(handle);
+        return channel && channel->sourceEnded;
+    }
     DWORD BASSDEF(BAOL_TestCost)(DWORD metric)
     {
         using namespace baol::impl;
@@ -299,6 +309,14 @@ extern "C"
         if (!channel)
         {
             return Fail(BASS_ERROR_HANDLE);
+        }
+        // Two callbacks must never wait for each other's operation tokens.
+        if (ChannelOp::Active() && !ChannelOp::Holds(channel.get()))
+            return Fail(BASS_ERROR_BUSY);
+        if (const auto* source = CurrentDownloadCallback())
+        {
+            std::lock_guard lock(channel->ioMutex);
+            if (channel->io.get() != source) return Fail(BASS_ERROR_BUSY);
         }
         channel->Close();
         return TRUE;
@@ -736,7 +754,15 @@ extern "C"
             channel->loopStartFrame = pos / std::max<size_t>(1, channel->BytesPerFrame());
             return TRUE;
         }
-        return channel->SetPositionBytes(pos, (mode & BASS_POS_FLUSH) != 0) ? TRUE : FALSE;
+        if (!channel->SetPositionBytes(pos, (mode & BASS_POS_FLUSH) != 0))
+        {
+            return FALSE;
+        }
+        if (!channel->usesPump)
+        {
+            channel->FireSync(BASS_SYNC_SETPOS, 0, true);
+        }
+        return TRUE;
     }
 
     QWORD BASSDEF(BASS_ChannelGetPosition)(DWORD handle, DWORD mode)
@@ -770,7 +796,8 @@ extern "C"
         }
         const DWORD baseType = type & 0xFF;
         if (baseType != BASS_SYNC_POS && baseType != BASS_SYNC_END && baseType != BASS_SYNC_SLIDE &&
-            baseType != BASS_SYNC_FREE && baseType != BASS_SYNC_STALL && baseType != BASS_SYNC_DOWNLOAD)
+            baseType != BASS_SYNC_FREE && baseType != BASS_SYNC_STALL && baseType != BASS_SYNC_DOWNLOAD &&
+            baseType != BASS_SYNC_SETPOS && !(baseType == BASS_SYNC_BAOL_SEEK && channel->usesPump))
         {
             SetError(BASS_ERROR_ILLTYPE);
             return 0;

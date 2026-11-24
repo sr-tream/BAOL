@@ -7,10 +7,32 @@
 namespace baol::impl
 {
 
+#ifdef BAOL_TEST_PROBES
+namespace
+{
+std::mutex g_pumpStartupMutex;
+std::condition_variable g_pumpStartupCv;
+bool g_holdPumpStartup = false;
+std::atomic<bool> g_pumpStartupWaiting{false};
+}
+
+extern "C" void BASSDEF(BAOL_TestHoldPumpStartup)(BOOL hold)
+{
+    std::lock_guard lock(g_pumpStartupMutex);
+    g_holdPumpStartup = hold != FALSE;
+    g_pumpStartupCv.notify_all();
+}
+
+extern "C" BOOL BASSDEF(BAOL_TestPumpStartupWaiting)()
+{
+    return g_pumpStartupWaiting;
+}
+#endif
+
 void Channel::StartPump()
 {
+    std::lock_guard<decltype(mutex)> lock(mutex);
     ConfigureLatency();
-    pumpStop = false;
     pumpThread = std::thread([self = shared_from_this()] { self->PumpLoop(); });
 }
 
@@ -18,6 +40,11 @@ void Channel::PumpLoop()
 {
     while (!pumpStop.load())
     {
+        ServiceNetworkSeek();
+        if (networkSeekPending.load())
+        {
+            continue;
+        }
         size_t freeFrames = 0;
         {
             std::lock_guard lock(ringMutex);
@@ -27,12 +54,15 @@ void Channel::PumpLoop()
         {
             std::unique_lock lock(ringMutex);
             pumpCv.wait_for(lock, std::chrono::milliseconds(20), [this] {
-                return pumpStop.load() || (ringCapacity - ringCount) >= chunkFrames;
+                return pumpStop.load() || networkSeekPending.load() || (ringCapacity - ringCount) >= chunkFrames;
             });
             continue;
         }
 
-        PumpSource(true);
+        if (!sourceEnded.load())
+        {
+            PumpSource(true);
+        }
 
         if (sourceEnded.load() && !pumpStop.load())
         {
@@ -40,7 +70,7 @@ void Channel::PumpLoop()
             // stream; do not spin while waiting for that.
             std::unique_lock lock(ringMutex);
             pumpCv.wait_for(lock, std::chrono::milliseconds(50),
-                            [this] { return pumpStop.load() || !sourceEnded.load(); });
+                            [this] { return pumpStop.load() || networkSeekPending.load() || !sourceEnded.load(); });
         }
     }
 }
@@ -73,11 +103,39 @@ bool CheckPlayable(bool isDecode)
 
 DWORD RegisterChannel(const ChannelPtr& channel)
 {
-    if (channel->network && !channel->isDecode)
+    // A published channel can be discovered by Device::Free immediately.
+    // Keep it alive and prevent teardown until both thread objects are installed.
+    ChannelOp startup(*channel);
+    const auto handle = Registry::Instance().Add(channel);
+    if (handle && channel->usesPump)
     {
-        channel->StartPump();
+        try
+        {
+#ifdef BAOL_TEST_PROBES
+            {
+                std::unique_lock lock(g_pumpStartupMutex);
+                if (g_holdPumpStartup)
+                {
+                    g_pumpStartupWaiting = true;
+                    g_pumpStartupCv.wait(lock, [] { return !g_holdPumpStartup; });
+                    g_pumpStartupWaiting = false;
+                }
+            }
+#endif
+            channel->StartPump();
+            if (channel->network && !channel->lengthKnown)
+            {
+                channel->metadataThread = std::thread([channel] { channel->ResolveNetworkLength(); });
+            }
+        }
+        catch (...)
+        {
+            channel->Close();
+            SetError(BASS_ERROR_CREATE);
+            return 0;
+        }
     }
-    return Registry::Instance().Add(channel);
+    return handle;
 }
 }  // namespace
 
@@ -132,8 +190,7 @@ extern "C"
             }
         }
 
-        Registry::Instance().Attach(handle, channel);
-        return handle;
+        return Registry::Instance().Attach(handle, channel) ? handle : 0;
     }
 
     HSTREAM BASSDEF(BASS_StreamCreateFile)(BOOL mem, const void* file, QWORD offset, QWORD length, DWORD flags)
@@ -167,6 +224,20 @@ extern "C"
         auto channel = NewChannel(flags, BASS_CTYPE_STREAM);
         channel->freq = decoder->Rate();
         channel->chans = decoder->Channels();
+        channel->usesPump = !mem && !channel->isDecode && (flags & BASS_ASYNCFILE) != 0;
+        if (channel->usesPump)
+        {
+            auto frames = decoder->LengthFrames();
+            if (frames <= 0 && decoder->ProbeLength())
+            {
+                frames = decoder->LengthFrames();
+            }
+            if (frames > 0)
+            {
+                channel->lengthFrames = static_cast<uint64_t>(frames);
+                channel->lengthKnown = true;
+            }
+        }
         channel->decoder = std::move(decoder);
         if (mem == 0 && file != nullptr)
         {
@@ -268,9 +339,17 @@ extern "C"
         auto channel = NewChannel(flags, BASS_CTYPE_STREAM);
         channel->freq = decoder->Rate();
         channel->chans = decoder->Channels();
+        const auto length = decoder->HeaderLengthFrames();
+        if (length > 0)
+        {
+            channel->lengthFrames = static_cast<uint64_t>(length);
+            channel->lengthKnown = true;
+            channel->networkLengthDone = true;
+        }
         channel->decoder = std::move(decoder);
         channel->filename = url;
         channel->network = true;
+        channel->usesPump = !channel->isDecode;
         // Remember the download callback/user pair the stream was created with so
         // BASS_ATTRIB_DOWNLOADPROC can replace or detach it later.
         channel->downloadProc = proc;

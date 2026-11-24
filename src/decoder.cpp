@@ -218,6 +218,24 @@ public:
         {
             ApplyMp3Gapless();
         }
+        if (IsUrlSource(_source.get()))
+        {
+            // WAV and FLAC expose a frame count from their header. Do not ask
+            // miniaudio for an MP3 length here: without Xing it scans the file.
+            const auto savedCursor = _source->Tell();
+            char magic[4]{};
+            if (_source->Seek(0))
+            {
+                const auto count = _source->Read(magic, sizeof(magic));
+                _source->Seek(savedCursor);
+                if (count == sizeof(magic) &&
+                    (!std::memcmp(magic, "RIFF", 4) || !std::memcmp(magic, "RF64", 4) ||
+                     !std::memcmp(magic, "riff", 4) || !std::memcmp(magic, "fLaC", 4)))
+                {
+                    _headerFrames = LengthFrames();
+                }
+            }
+        }
         return true;
     }
 
@@ -231,20 +249,26 @@ public:
             return;
         }
 
-        ma_uint64 decoded = 0;
-        const int64_t decodedFrames =
-            ma_decoder_get_length_in_pcm_frames(&_decoder, &decoded) == MA_SUCCESS
-                ? static_cast<int64_t>(decoded)
-                : -1;
         const int64_t audioFrames =
             gapless.xingFrames > 0 ? static_cast<int64_t>(gapless.xingFrames * gapless.samplesPerFrame) : -1;
 
         // Some decoders emit the Xing frame as audio as well; drop those extra
         // frames in addition to the encoder delay.
         uint64_t extra = 0;
-        if (decodedFrames > 0 && audioFrames > 0 && decodedFrames > audioFrames)
+        if (IsUrlSource(_source.get()))
         {
-            extra = static_cast<uint64_t>(decodedFrames - audioFrames);
+            // The bundled dr_mp3 emits the leading Xing/Info frame as PCM.
+            // Counting decoder frames here would scan to EOF on an HTTP stream.
+            extra = gapless.samplesPerFrame;
+        }
+        else if (audioFrames > 0)
+        {
+            ma_uint64 decoded = 0;
+            if (ma_decoder_get_length_in_pcm_frames(&_decoder, &decoded) == MA_SUCCESS &&
+                decoded > static_cast<uint64_t>(audioFrames))
+            {
+                extra = decoded - static_cast<uint64_t>(audioFrames);
+            }
         }
 
         // The MPEG-1 Layer III synthesis filterbank has an intrinsic 529 sample
@@ -308,6 +332,10 @@ public:
 
     bool SeekFrame(uint64_t frame) override
     {
+        if (frame > UINT64_MAX - _skipFrames)
+        {
+            return false;
+        }
         const uint64_t target = frame + _skipFrames;
         if (ma_decoder_seek_to_pcm_frame(&_decoder, target) != MA_SUCCESS)
         {
@@ -334,6 +362,11 @@ public:
         // stb_vorbis (push mode) cannot report a length at all, and some other
         // backends report 0 for streams they cannot measure.
         return _probedFrames > 0 ? _probedFrames : -1;
+    }
+
+    int64_t HeaderLengthFrames() const override
+    {
+        return _gaplessFrames > 0 ? static_cast<int64_t>(_gaplessFrames) : _headerFrames;
     }
 
     bool ProbeLength() override
@@ -506,6 +539,7 @@ private:
     uint32_t _rate = 44100;
     bool _atEnd = false;
     int64_t _probedFrames = 0;
+    int64_t _headerFrames = -1;
     uint64_t _skipFrames = 0;
     uint64_t _skipRemaining = 0;
     uint64_t _gaplessFrames = 0;

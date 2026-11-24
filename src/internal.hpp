@@ -60,7 +60,6 @@ constexpr DWORD kDefaultUpdatePeriodMs = 100;  // BASS_CONFIG_UPDATEPERIOD
 constexpr DWORD kDefaultNetTimeoutMs = 5000;   // BASS_CONFIG_NET_TIMEOUT
 constexpr DWORD kDefaultNetReadTimeoutMs = 10000;
 constexpr DWORD kDefaultNetPrebuf = 500;
-constexpr DWORD kDefaultLengthWaitMs = 5000;  // BASS_CONFIG_BAOL_LENGTH_WAIT
 
 // ---------------------------------------------------------------------------
 // Errors (thread-local, like BASS)
@@ -157,6 +156,10 @@ public:
     virtual int64_t Downloaded() const { return Length(); }
     // 1 while the transfer is still open, 0 otherwise.
     virtual bool Connected() const { return false; }
+    virtual std::unique_ptr<IoSource> CompletedView(const std::atomic<bool>&) { return {}; }
+    // Single decoder reader; a new seek may interrupt its I/O, not the download.
+    virtual void SetReadGeneration(const std::atomic<uint64_t>*, uint64_t = 0) {}
+    virtual void WakeReader() {}
     // Wakes up a blocked Read() and makes it return 0.
     virtual void Abort() {}
     // Aborts a transfer and guarantees its terminal callback has run.
@@ -184,6 +187,7 @@ std::shared_ptr<IoSource> OpenUrlSource(const std::string& url,
 // Replaces the download callback of a network source (BASS_ATTRIB_DOWNLOADPROC).
 bool SetUrlDownloadProc(IoSource* source, DOWNLOADPROC* proc, void* user);
 bool IsUrlSource(const IoSource* source);
+const IoSource* CurrentDownloadCallback();
 
 // ---------------------------------------------------------------------------
 // Decoders (miniaudio wrappers)
@@ -198,6 +202,8 @@ public:
     virtual bool SeekFrame(uint64_t frame) = 0;
     // -1 when unknown.
     virtual int64_t LengthFrames() const = 0;
+    // Metadata captured during opening, without scanning the audio data.
+    virtual int64_t HeaderLengthFrames() const { return -1; }
     // Optional: derives the length from the container when the backend cannot
     // report it (stb_vorbis in push mode). Returns true on success.
     virtual bool ProbeLength() { return false; }
@@ -376,7 +382,7 @@ private:
     void ReopenDefaultOutput();
     void ReleaseAlObjects();
 
-    bool _initialized = false;
+    std::atomic<bool> _initialized{false};
     bool _loopback = false;
     ALCdevice* _device = nullptr;
     ALCcontext* _context = nullptr;
@@ -466,6 +472,7 @@ public:
     std::shared_ptr<IoSource> io;
     std::mutex decoderMutex;
     bool network = false;  // source is an HTTP(S) stream
+    bool usesPump = false; // URL or BASS_ASYNCFILE playback
 
     // ---- state
     std::recursive_mutex mutex;
@@ -539,6 +546,7 @@ public:
     std::atomic<bool> sourceEnded{false};
     std::atomic<uint64_t> seekGeneration{0};
     bool started = false;
+    bool pumpNeedsRewind = false; // drained playback or a failed seek, not decoder read-ahead EOF
     // One buffer per consumer: the feeder, the network pump thread and
     // BASS_ChannelGetData never share a scratch buffer.
     std::vector<float> scratchFloat;
@@ -574,7 +582,24 @@ public:
 
     // ---- network pump
     std::thread pumpThread;
+    std::thread metadataThread;
     std::atomic<bool> pumpStop{false};
+    struct NetworkSeek
+    {
+        uint64_t frame;
+        uint64_t generation;
+        bool notify;
+    };
+    // One-slot command mailbox: newer seeks replace older requests. Only the
+    // pump touches the decoder for a network playback channel after opening.
+    std::optional<NetworkSeek> networkSeek; // guarded by mutex
+    std::atomic<bool> networkSeekPending{false}; // pump wait predicate
+#ifdef BAOL_TEST_PROBES
+    std::atomic<bool> networkSeekInFlight{false};
+#endif
+    std::mutex networkLengthMutex;
+    std::condition_variable networkLengthCv;
+    bool networkLengthDone = false; // guarded by networkLengthMutex
 
     // ---- recording (shared: the capture thread keeps it alive until it exits)
     std::shared_ptr<void> recordState;
@@ -590,6 +615,10 @@ public:
     void FinishIfDrained();
 private:
     void FinishClose();
+    void FlushPlaybackQueue();
+    void QueueNetworkSeek(uint64_t frame, bool notify);
+    void ServiceNetworkSeek();
+    void FinishNetworkLength();
 public:
 
     // -----------------------------------------------------------------
@@ -607,6 +636,7 @@ public:
     // Starts the dedicated pump thread used by network channels.
     void StartPump();
     void PumpLoop();
+    void ResolveNetworkLength();
 
     // -----------------------------------------------------------------
     // Playback control
@@ -634,7 +664,7 @@ public:
     DWORD GetData(void* buffer, DWORD length);
     QWORD FilePosition(DWORD mode);
 
-    void FireSync(DWORD baseType, DWORD data = 0);
+    void FireSync(DWORD baseType, DWORD data = 0, bool immediate = false, bool autoClose = false);
     void CheckPosSyncs();
 };
 
@@ -649,12 +679,14 @@ public:
             if (&p->_channel == ch) return true;
         return false;
     }
-    explicit ChannelOp(Channel& ch, bool wait = true) : _channel(ch)
+    static bool Active() { return top != nullptr; }
+    enum class Admission { Wait, Try };
+    explicit ChannelOp(Channel& ch, Admission admission = Admission::Wait) : _channel(ch)
     {
         std::unique_lock lock(ch.gateMutex);
         auto ready = [&] { return ch.closing || !ch.exclusive ||
                     ch.exclusiveOwner == std::this_thread::get_id(); };
-        if (!wait && !ready()) return;
+        if (admission == Admission::Try && !ready()) return;
         ch.gateCv.wait(lock, ready);
         if (ch.closing) return;
         ++ch.activeOps;
@@ -697,6 +729,7 @@ class Registry
     std::unordered_map<DWORD, ChannelPtr> _channels;
     std::unordered_map<DWORD, std::shared_ptr<Fx>> _fx;
     std::unordered_map<DWORD, std::shared_ptr<SyncEntry>> _syncs;
+    bool _playbackOpen = false;
     uint32_t _nextChannel = kFirstChannelHandle;
     uint32_t _nextFx = kFirstFxHandle;
     uint32_t _nextSync = kFirstSyncHandle;
@@ -710,6 +743,8 @@ public:
     ChannelPtr Find(DWORD handle) const;
     ChannelPtr Remove(DWORD handle);
     std::vector<ChannelPtr> Snapshot() const;
+    void OpenPlayback();
+    std::vector<ChannelPtr> ClosePlayback();
     void SnapshotInto(std::vector<ChannelPtr>& out) const;
 
     DWORD AddFx(std::shared_ptr<Fx> fx);

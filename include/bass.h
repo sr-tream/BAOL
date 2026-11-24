@@ -161,7 +161,7 @@ typedef DWORD HPLUGIN;  /* plugin handle (unsupported) */
 /* BAOL extensions, outside the BASS option range on purpose. */
 #define BASS_CONFIG_BAOL_DEVICE 0x1000    /* const char*: force an OpenAL device name */
 #define BASS_CONFIG_BAOL_NULL_DEVICE 0x1001 /* const char*: name of the "No Sound" device */
-#define BASS_CONFIG_BAOL_LENGTH_WAIT 0x1002 /* DWORD ms: bounded wait in BASS_ChannelGetLength for URL streams */
+#define BASS_CONFIG_BAOL_LENGTH_WAIT 0x1002 /* DWORD ms: opt-in wait for URL duration, default 0 */
 #define BASS_CONFIG_BAOL_LOOPBACK 0x1003    /* DWORD 1: open OpenAL-Soft's loopback device (offline rendering) */
 #define BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT 0x1004 /* DWORD, default 1; sampled by BASS_Init */
 #define BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT  0x1005 /* DWORD, default 1; sampled by BASS_RecordInit */
@@ -273,6 +273,7 @@ typedef struct
 #define BASS_SAMPLE_OVER_DIST 0x30000
 
 #define BASS_STREAM_PRESCAN 0x20000
+#define BASS_ASYNCFILE 0x40000000 /* file playback: worker handles decoding and seeks */
 #define BASS_STREAM_AUTOFREE 0x40000
 #define BASS_STREAM_RESTRATE 0x80000
 #define BASS_STREAM_BLOCK 0x100000
@@ -398,6 +399,7 @@ typedef void(CALLBACK DOWNLOADPROC)(const void* buffer, DWORD length, void* user
 #define BASS_SYNC_DOWNLOAD 7
 #define BASS_SYNC_FREE 8
 #define BASS_SYNC_SETPOS 11
+#define BASS_SYNC_BAOL_SEEK 0x7e /* async seek result, data = BASS_OK or BASS_ERROR_POSITION */
 #define BASS_SYNC_THREAD 0x20000000
 #define BASS_SYNC_MIXTIME 0x40000000
 #define BASS_SYNC_ONETIME 0x80000000

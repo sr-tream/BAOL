@@ -353,17 +353,37 @@ either impossible or where BASS's documentation leaves a choice.
   replaces/detaches the callback; `BASS_StreamFree` cancels the transfer, joins
   its thread and guarantees that all download callbacks (including the terminal
   one) have finished before it returns.
-  `BASS_ChannelGetLength` answers from the decoder metadata when possible and
-  otherwise waits up to `BASS_CONFIG_BAOL_LENGTH_WAIT` (default 5000 ms, BAOL
-  extension) for the transfer to complete, so a length is available even for
-  containers whose decoder needs the end of the file (Ogg uses a granule-position
-  probe instead). It returns `-1` if the length is still unknown — exactly the
-  value BASS clients check before treating a stream as "timeless".
-* **Threading.** One feeder thread per initialised device drives all playback;
-  network channels additionally own one pump thread each (their reads block).
+  For URL playback, `BASS_ChannelGetLength` returns the cached duration or `-1`
+  immediately by default. A separate metadata worker resolves the duration after download when
+  the header doesn't provide it (e.g. MP3 without Xing or Ogg Vorbis); poll
+  again later if the duration matters. `BASS_CONFIG_BAOL_LENGTH_WAIT` is an
+  opt-in wait in milliseconds (default `0`); leave it at `0` on a game thread.
+  `BASS_ChannelSetPosition` queues URL playback seeks without waiting on the
+  decoder or network. `TRUE` means accepted, not completed; a target beyond a
+  known duration is rejected immediately. Pending requests coalesce to the
+  latest one; a new seek interrupts an older request's HTTP read without
+  cancelling the download. Playback stalls rather than feeding old PCM while a seek is
+  pending, and `BASS_ChannelGetPosition` reports the applied position, not the
+  requested one. `BASS_SYNC_BAOL_SEEK` reports the result of a non-superseded seek
+  with `data = BASS_OK` or `BASS_ERROR_POSITION`, even while output is paused.
+  `BASS_SYNC_SETPOS` signals a successful position change. An async seek failure
+  stops playback. `BASS_ChannelStop` queues its decoder rewind.
+* **Local file playback.** Use `BASS_ASYNCFILE` with `BASS_StreamCreateFile`
+  to read, decode and seek on a worker with the same queued seek semantics.
+  Opening the file and inspecting its metadata still happen in the creation
+  call; move creation off latency-sensitive threads. Without that flag,
+  local playback seeks remain synchronous, as do decode-only seeks.
+* **Threading.** One feeder thread per initialised device drives output.
+  URL and async file playback use an additional pump per channel. URL streams
+  without header duration also use a metadata worker until completion.
   Public API calls are safe from any thread. Each channel buffers about
   4×20 ms of audio (2×5 ms with `BASS_ATTRIB_NOBUFFER=1`), so latency is
   ~20–90 ms rather than BASS's configurable ~500 ms.
+  Inside a channel operation (including sync callbacks), `BASS_Free` and
+  freeing an unrelated channel return `BASS_ERROR_BUSY`; schedule those calls
+  after the callback returns. Freeing the current channel remains supported.
+  Queued syncs on a channel locked by another thread wait for a later update
+  without holding up playback of other channels.
 * **Recording** uses `ALC_EXT_CAPTURE` (`alcCaptureOpenDevice`) and delivers
   interleaved 16-bit blocks of the requested period (high word of `flags`,
   default 100 ms) to `RECORDPROC` after the channel's volume and FX chain.

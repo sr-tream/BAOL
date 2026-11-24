@@ -38,7 +38,7 @@ class FileSource final : public IoSource
     std::FILE* _file = nullptr;
     int64_t _start = 0;
     int64_t _size = 0;
-    int64_t _cursor = 0;
+    std::atomic<int64_t> _cursor{0};
 
 public:
     ~FileSource() override
@@ -122,8 +122,11 @@ class MemorySource final : public IoSource
     const uint8_t* _base = nullptr;
     int64_t _size = 0;
     int64_t _cursor = 0;
+    const std::atomic<bool>* _cancel = nullptr;
 
 public:
+    explicit MemorySource(const std::atomic<bool>* cancel = nullptr) : _cancel(cancel) {}
+
     bool Open(const void* data, uint64_t offset, uint64_t length)
     {
         if (data == nullptr)
@@ -143,7 +146,7 @@ public:
     size_t Read(void* dst, size_t bytes) override
     {
         const int64_t remaining = _size - _cursor;
-        if (remaining <= 0)
+        if (remaining <= 0 || (_cancel && _cancel->load()))
         {
             return 0;
         }
@@ -155,7 +158,7 @@ public:
 
     bool Seek(int64_t offset) override
     {
-        if (offset < 0 || offset > _size)
+        if (offset < 0 || offset > _size || (_cancel && _cancel->load()))
         {
             return false;
         }
@@ -298,6 +301,10 @@ public:
         std::unique_lock lock(_mutex);
         for (;;)
         {
+            if (ReadInterrupted())
+            {
+                return 0;
+            }
             const int64_t available = static_cast<int64_t>(_data.size());
             if (_cursor < available)
             {
@@ -315,10 +322,10 @@ public:
             const auto timeout =
                 std::chrono::milliseconds(_readTimeoutMs == 0 ? 1000 : static_cast<int>(_readTimeoutMs));
             _cv.wait_for(lock, timeout, [this] {
-                return _aborted || _finished || _cursor < static_cast<int64_t>(_data.size());
+                return ReadInterrupted() || _aborted || _finished || _cursor < static_cast<int64_t>(_data.size());
             });
 
-            if (_cursor >= static_cast<int64_t>(_data.size()) && !_aborted && !_finished &&
+            if (_cursor >= static_cast<int64_t>(_data.size()) && !ReadInterrupted() && !_aborted && !_finished &&
                 _readTimeoutMs != 0)
             {
                 // BASS_CONFIG_NET_READTIMEOUT expired: treat the transfer as dead.
@@ -342,10 +349,10 @@ public:
         {
             const auto timeout = std::chrono::milliseconds(_readTimeoutMs == 0 ? 30000 : _readTimeoutMs);
             _cv.wait_for(lock, timeout, [this, offset] {
-                return _aborted || _finished || offset <= static_cast<int64_t>(_data.size());
+                return ReadInterrupted() || _aborted || _finished || offset <= static_cast<int64_t>(_data.size());
             });
         }
-        if (offset > static_cast<int64_t>(_data.size()))
+        if (ReadInterrupted() || offset > static_cast<int64_t>(_data.size()))
         {
             return false;
         }
@@ -391,6 +398,34 @@ public:
     {
         std::lock_guard lock(_mutex);
         return !_finished && !_aborted;
+    }
+
+    std::unique_ptr<IoSource> CompletedView(const std::atomic<bool>& closing) override
+    {
+        std::lock_guard lock(_mutex);
+        if (!_completed)
+        {
+            return {};
+        }
+        // _data is immutable after completion. The metadata worker keeps
+        // this UrlSource alive and uses a separate cursor.
+        auto view = std::make_unique<MemorySource>(&closing);
+        if (!view->Open(_data.data(), 0, _data.size()))
+            return {};
+        return view;
+    }
+
+    void SetReadGeneration(const std::atomic<uint64_t>* generation, uint64_t expected) override
+    {
+        std::lock_guard lock(_mutex);
+        _readGeneration = generation;
+        _expectedGeneration = expected;
+    }
+
+    void WakeReader() override
+    {
+        std::lock_guard lock(_mutex);
+        _cv.notify_all();
     }
 
     bool WaitForEnd(int timeoutMs) override
@@ -442,7 +477,7 @@ public:
         }
         if (proc != nullptr)
         {
-            proc(nullptr, 0, user);
+            InvokeDownload(proc, nullptr, 0, user);
         }
     }
 
@@ -460,6 +495,23 @@ public:
     }
 
 private:
+    void InvokeDownload(DOWNLOADPROC* proc, const void* data, DWORD bytes, void* user)
+    {
+        struct Restore {
+            const IoSource* previous;
+            ~Restore() { callbackSource = previous; }
+        } guard{callbackSource};
+        callbackSource = this;
+        proc(data, bytes, user);
+    }
+public:
+    inline static thread_local const IoSource* callbackSource = nullptr;
+private:
+    bool ReadInterrupted() const
+    {
+        return _readGeneration && _readGeneration->load() != _expectedGeneration;
+    }
+
     void FireStatus()
     {
         DOWNLOADPROC* proc = nullptr;
@@ -478,7 +530,7 @@ private:
         }
         if (proc != nullptr && !block.empty())
         {
-            proc(block.c_str(), 0, user);
+            InvokeDownload(proc, block.c_str(), 0, user);
         }
     }
 
@@ -500,7 +552,7 @@ private:
         _cv.notify_all();
         if (proc != nullptr)
         {
-            proc(data.data(), static_cast<DWORD>(data.size()), user);
+            InvokeDownload(proc, data.data(), static_cast<DWORD>(data.size()), user);
         }
     }
 
@@ -651,7 +703,7 @@ private:
             // observe the callback before BASS_StreamFree returns; the thread
             // holds its own reference to this object, so a stream freed inside
             // the callback stays valid for the rest of DownloadThread.
-            proc(nullptr, 0, user);
+            InvokeDownload(proc, nullptr, 0, user);
         }
     }
 
@@ -666,6 +718,8 @@ private:
     mutable std::mutex _mutex;
     std::condition_variable _cv;
     std::vector<uint8_t> _data;
+    const std::atomic<uint64_t>* _readGeneration = nullptr; // under _mutex
+    uint64_t _expectedGeneration = 0;
     int64_t _cursor = 0;
     int64_t _total = -1;
     bool _finished = false;
@@ -756,5 +810,7 @@ bool IsUrlSource(const IoSource* source)
 {
     return dynamic_cast<const UrlSource*>(source) != nullptr;
 }
+
+const IoSource* CurrentDownloadCallback() { return UrlSource::callbackSource; }
 
 }  // namespace baol::impl

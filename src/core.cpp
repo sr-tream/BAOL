@@ -35,7 +35,6 @@ ConfigStore::ConfigStore()
     _values[BASS_CONFIG_NET_PREBUF] = kDefaultNetPrebuf;
     _values[BASS_CONFIG_3DALGORITHM] = BASS_3DALG_DEFAULT;
     _values[BASS_CONFIG_FLOAT] = 0;
-    Set(BASS_CONFIG_BAOL_LENGTH_WAIT, kDefaultLengthWaitMs);
     Set(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 1);
     Set(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 1);
     _values[BASS_CONFIG_REC_BUFFER] = kDefaultBufferMs;
@@ -146,7 +145,7 @@ std::optional<std::string> ConfigStore::GetString(DWORD option) const
 namespace
 {
 std::mutex g_callbackMutex;
-std::deque<std::function<void()>> g_callbacks;
+std::vector<std::function<void()>> g_callbacks;
 }
 
 void PostCallback(std::function<void()> fn)
@@ -157,20 +156,14 @@ void PostCallback(std::function<void()> fn)
 
 void DrainCallbacks()
 {
-    for (;;)
+    // A callback contending with an exclusive channel lock may be reposted.
+    // Process one batch only, so a retry cannot spin on this feeder tick.
+    std::vector<std::function<void()>> batch;
     {
-        std::function<void()> fn;
-        {
-            std::lock_guard lock(g_callbackMutex);
-            if (g_callbacks.empty())
-            {
-                return;
-            }
-            fn = std::move(g_callbacks.front());
-            g_callbacks.pop_front();
-        }
-        fn();
+        std::lock_guard lock(g_callbackMutex);
+        batch.swap(g_callbacks);
     }
+    for (auto& fn : batch) fn();
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +198,10 @@ bool Registry::Attach(DWORD handle, ChannelPtr channel)
         return false;
     }
     std::lock_guard lock(_mutex);
+    if (!channel->isDecode && !channel->isRecord && !_playbackOpen)
+    {
+        return Fail(BASS_ERROR_INIT);
+    }
     channel->handle = handle;
     _channels[handle] = std::move(channel);
     return true;
@@ -238,6 +235,25 @@ std::vector<ChannelPtr> Registry::Snapshot() const
     std::vector<ChannelPtr> out;
     SnapshotInto(out);
     return out;
+}
+
+void Registry::OpenPlayback()
+{
+    std::lock_guard lock(_mutex);
+    _playbackOpen = true;
+}
+
+std::vector<ChannelPtr> Registry::ClosePlayback()
+{
+    std::lock_guard lock(_mutex);
+    _playbackOpen = false;
+    std::vector<ChannelPtr> channels;
+    channels.reserve(_channels.size());
+    for (const auto& [handle, channel] : _channels)
+    {
+        channels.push_back(channel);
+    }
+    return channels;
 }
 
 void Registry::SnapshotInto(std::vector<ChannelPtr>& out) const

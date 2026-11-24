@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -131,6 +132,16 @@ public:
     // When set, only `bytes` of the body are sent while Content-Length still
     // declares the full size: a truncated transfer.
     void SetTruncateAt(size_t bytes) { _truncateAt = bytes; }
+    // Hold the response open after a prefix until the test releases the body.
+    void PauseAfter(size_t bytes) { _pauseAfter = bytes; }
+    void ReleaseBody()
+    {
+        {
+            std::lock_guard lock(_bodyMutex);
+            _bodyReleased = true;
+        }
+        _bodyCv.notify_all();
+    }
 
     bool Start()
     {
@@ -182,6 +193,7 @@ public:
         {
             return;
         }
+        ReleaseBody();
         // The accept loop polls with a short timeout, so setting the stop flag is
         // enough to make it exit; the descriptor stays valid until the thread is
         // joined (it reads _listen on its own thread).
@@ -292,7 +304,20 @@ private:
         size_t sent = 0;
         while (sent < bodySize && !_stop.load())
         {
-            const size_t amount = std::min(chunk, bodySize - sent);
+            if (_pauseAfter != 0 && sent == _pauseAfter)
+            {
+                std::unique_lock lock(_bodyMutex);
+                _bodyCv.wait(lock, [this] { return _bodyReleased; });
+                if (_stop.load())
+                {
+                    break;
+                }
+            }
+            size_t amount = std::min(chunk, bodySize - sent);
+            if (sent < _pauseAfter)
+            {
+                amount = std::min(amount, _pauseAfter - sent);
+            }
 #if defined(_WIN32)
             const int written = ::send(client, reinterpret_cast<const char*>(_body.data() + sent),
                                        static_cast<int>(amount), 0);
@@ -332,6 +357,10 @@ private:
     std::chrono::milliseconds _chunkDelay{0};
     size_t _chunkSize = 0;
     size_t _truncateAt = 0;
+    size_t _pauseAfter = 0;
+    std::mutex _bodyMutex;
+    std::condition_variable _bodyCv;
+    bool _bodyReleased = false;
     std::thread _thread;
     std::mutex _workersMutex;
     std::vector<std::thread> _workers;

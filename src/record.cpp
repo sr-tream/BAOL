@@ -244,7 +244,7 @@ bool FollowInput(RecordState& state)
 bool DeliverBlock(RecordState& state, size_t frames)
 {
     Channel& channel = *state.channel;
-    ChannelOp op(channel, false);
+    ChannelOp op(channel, ChannelOp::Admission::Try);
     if (!op) return !channel.closing;
     const size_t samples = frames * state.chans;
 

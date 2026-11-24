@@ -55,6 +55,7 @@ void Channel::Close(bool deviceFree)
             ringCv.notify_all();
             pumpCv.notify_all();
             gateCv.notify_all();
+            FinishNetworkLength();
         }
     }
     if (ChannelOp::Holds(this) || exclusiveOwner == self || closer == self) return;
@@ -104,6 +105,10 @@ void Channel::FinishClose()
     else if (pumpThread.joinable())
     {
         pumpThread.join();
+    }
+    if (metadataThread.joinable())
+    {
+        metadataThread.join();
     }
     {
         auto& device = DeviceImpl::Instance();
@@ -313,7 +318,7 @@ size_t Channel::RingTake(float* dst, size_t frames)
     }
     ringHead = (ringHead + n) % ringCapacity;
     ringCount -= n;
-    if (isNetwork() && ringCapacity - ringCount >= chunkFrames.load()) pumpCv.notify_one();
+    if (usesPump && ringCapacity - ringCount >= chunkFrames.load()) pumpCv.notify_one();
     return n;
 }
 
@@ -353,6 +358,28 @@ void Channel::RingClear()
 // ---------------------------------------------------------------------------
 // Source pumping
 // ---------------------------------------------------------------------------
+namespace
+{
+class ReadGeneration
+{
+public:
+    ReadGeneration(IoSource* source, const std::atomic<uint64_t>& generation, uint64_t expected) : _source(source)
+    {
+        if (_source)
+            _source->SetReadGeneration(&generation, expected);
+    }
+
+    ~ReadGeneration()
+    {
+        if (_source)
+            _source->SetReadGeneration(nullptr);
+    }
+
+private:
+    IoSource* _source;
+};
+}
+
 void Channel::PumpSource(bool fromPumpThread)
 {
     ChannelOp op(*this);
@@ -383,13 +410,18 @@ void Channel::PumpSource(bool fromPumpThread)
         // is done with them.
         std::shared_ptr<Decoder> localDecoder;
         std::shared_ptr<PushFifo> localPush;
+        uint64_t generation;
         {
             std::lock_guard<decltype(mutex)> lock(mutex);
+            if (networkSeek)
+            {
+                return;
+            }
             localDecoder = decoder;
             localPush = push;
+            generation = seekGeneration.load();
         }
 
-        const uint64_t generation = seekGeneration.load();
         size_t got = 0;
         if (localPush)
         {
@@ -403,8 +435,9 @@ void Channel::PumpSource(bool fromPumpThread)
         {
             {
                 std::lock_guard lock(decoderMutex);
+                const ReadGeneration reader(network ? io.get() : nullptr, seekGeneration, generation);
                 got = localDecoder->Read(pumpFloat.data(), pumpChunk);
-                if (got == 0 && localDecoder->Ended())
+                if (got == 0 && localDecoder->Ended() && seekGeneration.load() == generation)
                 {
                     const uint64_t loopStart = loopStartFrame.load();
                     const uint64_t target = loopStart == UINT64_MAX ? 0 : loopStart;
@@ -414,26 +447,31 @@ void Channel::PumpSource(bool fromPumpThread)
                     }
                 }
             }
-            if (got == 0)
-            {
-                if (!sourceEnded.exchange(true))
-                {
-                    std::lock_guard lock(ringMutex);
-                    ringCv.notify_all();
-                }
-                return;
-            }
         }
         else
         {
             return;
         }
 
+        // Publish PCM/EOF atomically with respect to network seek admission.
+        // For local sources, the feeder already holds the channel mutex.
+        std::unique_lock<decltype(mutex)> publish(mutex, std::defer_lock);
+        if (usesPump)
+        {
+            publish.lock();
+        }
         if (seekGeneration.load() != generation)
         {
-            // The channel was seeked while this chunk was being decoded: it
-            // belongs to the old position and must not be played.
-            continue;
+            return;
+        }
+        if (got == 0)
+        {
+            if (!sourceEnded.exchange(true))
+            {
+                std::lock_guard lock(ringMutex);
+                ringCv.notify_all();
+            }
+            return;
         }
 
         RingPush(pumpFloat.data(), got);
@@ -639,8 +677,8 @@ bool Channel::Play(bool restart)
     }
     if (state == BASS_ACTIVE_PAUSED || state == BASS_ACTIVE_STALLED)
     {
-        state = BASS_ACTIVE_PLAYING;
-        if (!device.DevicePaused() && !device.DeviceStopped())
+        state = networkSeek ? BASS_ACTIVE_STALLED : BASS_ACTIVE_PLAYING;
+        if (!networkSeek && !device.DevicePaused() && !device.DeviceStopped())
         {
             AlLock alLock(device);
             alLock.SourcePlay(alSource);
@@ -648,8 +686,9 @@ bool Channel::Play(bool restart)
         return true;
     }
 
-    // Restart an ended non-looping stream from the beginning, as BASS does.
-    if (sourceEnded && (flags & BASS_SAMPLE_LOOP) == 0)
+    // A pumped decoder can read all the way to EOF before the channel plays
+    // its first sample. Only rewind once playback itself has ended.
+    if (!networkSeek && (usesPump ? pumpNeedsRewind : (sourceEnded && !(flags & BASS_SAMPLE_LOOP))))
     {
         if (!SetPositionBytes(0, true))
         {
@@ -690,23 +729,11 @@ bool Channel::Pause()
     return true;
 }
 
-bool Channel::Stop()
+void Channel::FlushPlaybackQueue()
 {
-    ChannelOp op(*this);
-    if (!op) return Fail(BASS_ERROR_HANDLE);
-    if (isRecord)
-    {
-        return RecordChannelStop(this);
-    }
-    auto& device = DeviceImpl::Instance();
-    if (!device.Initialized())
-    {
-        return Fail(BASS_ERROR_INIT);
-    }
-    std::lock_guard<decltype(mutex)> lock(mutex);
     if (alSource != 0)
     {
-        AlLock alLock(device);
+        AlLock alLock(DeviceImpl::Instance());
         alLock.SourceStop(alSource);
         ALint queued = 0;
         alLock.GetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
@@ -720,7 +747,30 @@ bool Channel::Stop()
     freeCount = ownedBuffers;
     queueHead = 0;
     queuedBuffers = pendingUpload = 0;
+    RingClear();
+}
+
+bool Channel::Stop()
+{
+    ChannelOp op(*this);
+    if (!op) return Fail(BASS_ERROR_HANDLE);
+    if (isRecord)
+    {
+        return RecordChannelStop(this);
+    }
+    if (!DeviceImpl::Instance().Initialized())
+    {
+        return Fail(BASS_ERROR_INIT);
+    }
+    std::lock_guard<decltype(mutex)> lock(mutex);
+    FlushPlaybackQueue();
     state = BASS_ACTIVE_STOPPED;
+    framesPlayed = 0;
+    if (usesPump)
+    {
+        QueueNetworkSeek(0, false);
+        return true;
+    }
     seekGeneration.fetch_add(1);
     if (decoder)
     {
@@ -734,8 +784,6 @@ bool Channel::Stop()
         push->Clear();
         sourceEnded = false;
     }
-    RingClear();
-    framesPlayed = 0;
     return true;
 }
 
@@ -772,7 +820,7 @@ void Channel::ServiceAudio(bool background)
     {
         return;
     }
-    ChannelOp op(*this, !background);
+    ChannelOp op(*this, background ? ChannelOp::Admission::Try : ChannelOp::Admission::Wait);
     if (!op) return;
     auto& device = DeviceImpl::Instance();
     if (!device.Initialized())
@@ -802,6 +850,12 @@ void Channel::ServiceAudio(bool background)
 
     ApplySlides(NowMicros());
 
+    if (networkSeek)
+    {
+        state = BASS_ACTIVE_STALLED;
+        return;
+    }
+
     // 1. Reclaim processed buffers.
     {
         AlLock alLock(device);
@@ -826,8 +880,8 @@ void Channel::ServiceAudio(bool background)
     }
 
     // 2. Top up the software ring from local sources (including push streams);
-    //    network channels run their own pump thread because their reads block.
-    if (!isNetwork())
+    //    URL and asynchronous file channels do their I/O on a separate pump.
+    if (!usesPump)
     {
         PumpSource(false);
     }
@@ -908,24 +962,12 @@ void Channel::ServiceAudio(bool background)
             alLock.SourceStop(alSource);
         }
         state = BASS_ACTIVE_STOPPED;
+        pumpNeedsRewind = usesPump;
         if (lengthKnown)
         {
             framesPlayed = lengthFrames;
         }
-        FireSync(BASS_SYNC_END);
-        if ((flags & BASS_STREAM_AUTOFREE) != 0)
-        {
-            const DWORD handleCopy = handle;
-            PostCallback([handleCopy] {
-                // Close first, then drop the handle: Close waits for a lock held by
-                // another thread, and that thread must still be able to unlock.
-                auto channel = Registry::Instance().Find(handleCopy);
-                if (channel)
-                {
-                    channel->Close();
-                }
-            });
-        }
+        FireSync(BASS_SYNC_END, 0, false, (flags & BASS_STREAM_AUTOFREE) != 0);
     }
     else if (state == BASS_ACTIVE_PLAYING && hasPosSyncs)
     {
@@ -978,6 +1020,53 @@ bool Channel::TryResolveLength()
     return true;
 }
 
+void Channel::FinishNetworkLength()
+{
+    {
+        std::lock_guard lock(networkLengthMutex);
+        networkLengthDone = true;
+    }
+    networkLengthCv.notify_all();
+}
+
+void Channel::ResolveNetworkLength()
+{
+    // Close aborts the source and joins this worker before changing io.
+    // Wait without a ChannelOp: close must be able to reach the join.
+    try
+    {
+        while (!closing && !io->WaitForEnd(1000))
+        {
+        }
+        if (!closing)
+        {
+            // Use a second decoder over completed data: a long scan must not
+            // stop the live pump or move its cursor.
+            auto view = io->CompletedView(closing);
+            int error;
+            if (auto probe = CreateDecoder(std::move(view), &error, chans, freq, true))
+            {
+                auto frames = probe->LengthFrames();
+                if (frames <= 0 && probe->ProbeLength())
+                {
+                    frames = probe->LengthFrames();
+                }
+                if (frames > 0)
+                {
+                    std::lock_guard<decltype(mutex)> lock(mutex);
+                    lengthFrames = static_cast<uint64_t>(frames);
+                    lengthKnown = true;
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        // Metadata is optional; leave the duration unknown on failure.
+    }
+    FinishNetworkLength();
+}
+
 uint64_t Channel::LengthBytes()
 {
     ChannelOp op(*this);
@@ -985,6 +1074,18 @@ uint64_t Channel::LengthBytes()
     if (isRecord)
     {
         return static_cast<uint64_t>(-1);
+    }
+    if (usesPump)
+    {
+        const DWORD wait = Config().Get(BASS_CONFIG_BAOL_LENGTH_WAIT);
+        if (network && wait != 0)
+        {
+            std::unique_lock lock(networkLengthMutex);
+            networkLengthCv.wait_for(lock, std::chrono::milliseconds(wait),
+                                     [this] { return networkLengthDone; });
+        }
+        std::lock_guard<decltype(mutex)> lock(mutex);
+        return lengthKnown ? lengthFrames * BytesPerFrame() : UINT64_MAX;
     }
     {
         std::lock_guard<decltype(mutex)> lock(mutex);
@@ -998,6 +1099,7 @@ uint64_t Channel::LengthBytes()
     // so a completed download is not required to answer.
     if (TryResolveLength())
     {
+        std::lock_guard<decltype(mutex)> lock(mutex);
         return lengthFrames * BytesPerFrame();
     }
 
@@ -1015,12 +1117,13 @@ uint64_t Channel::LengthBytes()
         const DWORD wait = Config().Get(BASS_CONFIG_BAOL_LENGTH_WAIT);
         if (source && wait > 0)
         {
-            source->WaitForEnd(static_cast<int>(wait));
+            source->WaitForEnd(static_cast<int>(std::min<DWORD>(wait, INT32_MAX)));
         }
     }
 
     if (TryResolveLength())
     {
+        std::lock_guard<decltype(mutex)> lock(mutex);
         return lengthFrames * BytesPerFrame();
     }
     return static_cast<uint64_t>(-1);
@@ -1050,16 +1153,93 @@ uint64_t Channel::PositionBytes()
             }
         }
     }
-    if (state == BASS_ACTIVE_STOPPED && sourceEnded && lengthKnown)
-    {
-        frames = lengthFrames;
-    }
     if ((flags & BASS_SAMPLE_LOOP) != 0 && lengthKnown && lengthFrames > 0)
     {
         // BASS reports a looping channel's position inside the file.
         frames %= lengthFrames;
     }
     return frames * BytesPerFrame();
+}
+
+void Channel::QueueNetworkSeek(uint64_t frame, bool notify)
+{
+    if (state == BASS_ACTIVE_PLAYING)
+    {
+        // Stop the old OpenAL queue immediately, even if the feeder is busy.
+        // There is no decoder or network work under either playback lock.
+        if (alSource != 0)
+        {
+            AlLock alLock(DeviceImpl::Instance());
+            alLock.SourcePause(alSource);
+        }
+        state = BASS_ACTIVE_STALLED;
+    }
+    networkSeek = NetworkSeek{frame, ++seekGeneration, notify};
+    if (network)
+        io->WakeReader();
+    // The pump waits with ringMutex; publish and wake under the same lock.
+    std::lock_guard lock(ringMutex);
+    networkSeekPending = true;
+    pumpCv.notify_all();
+}
+
+void Channel::ServiceNetworkSeek()
+{
+    if (!networkSeekPending.load())
+    {
+        return;
+    }
+    ChannelOp op(*this);
+    if (!op)
+    {
+        return;
+    }
+    NetworkSeek request;
+    bool valid;
+    {
+        std::lock_guard<decltype(mutex)> lock(mutex);
+        request = *networkSeek;
+        valid = !lengthKnown || request.frame <= lengthFrames;
+    }
+    // Seeking compressed audio can decode/scan data and wait for HTTP.
+    // No playback/AL locks are held while it runs.
+#ifdef BAOL_TEST_PROBES
+    networkSeekInFlight = true;
+#endif
+    bool success;
+    {
+        const ReadGeneration reader(network ? io.get() : nullptr, seekGeneration, request.generation);
+        success = valid && decoder->SeekFrame(request.frame);
+    }
+#ifdef BAOL_TEST_PROBES
+    networkSeekInFlight = false;
+#endif
+    std::lock_guard<decltype(mutex)> lock(mutex);
+    if (closing || networkSeek->generation != request.generation)
+    {
+        return;
+    }
+    FlushPlaybackQueue();
+    networkSeek.reset();
+    networkSeekPending = false;
+    sourceEnded = !success;
+    pumpNeedsRewind = !success;
+    if (success)
+    {
+        framesPlayed = framesConsumed = request.frame;
+    }
+    else
+    {
+        // A failed decoder seek may have moved its cursor. Do not resume
+        // from an indeterminate position; a subsequent play can rewind.
+        state = BASS_ACTIVE_STOPPED;
+    }
+    if (request.notify)
+    {
+        if (success)
+            FireSync(BASS_SYNC_SETPOS);
+        FireSync(BASS_SYNC_BAOL_SEEK, success ? BASS_OK : BASS_ERROR_POSITION);
+    }
 }
 
 bool Channel::SetPositionBytes(uint64_t bytes, bool flush)
@@ -1078,28 +1258,21 @@ bool Channel::SetPositionBytes(uint64_t bytes, bool flush)
     const uint64_t frame = bytes / std::max<size_t>(1, BytesPerFrame());
 
     auto& device = DeviceImpl::Instance();
-    if (!device.Initialized())
+    if (!isDecode && !device.Initialized())
     {
         return Fail(BASS_ERROR_INIT);
     }
 
-    if (alSource != 0)
+    if (lengthKnown && frame > lengthFrames)
     {
-        AlLock alLock(device);
-        alLock.SourceStop(alSource);
-        ALint queued = 0;
-        alLock.GetSourcei(alSource, AL_BUFFERS_QUEUED, &queued);
-        while (queued-- > 0)
-        {
-            ALuint buffer = 0;
-            alLock.SourceUnqueueBuffers(alSource, 1, &buffer);
-        }
+        return Fail(BASS_ERROR_POSITION);
     }
-    freeBuffers = alBuffers;
-    freeCount = ownedBuffers;
-    queueHead = 0;
-    queuedBuffers = pendingUpload = 0;
-    RingClear();
+    if (usesPump)
+    {
+        QueueNetworkSeek(frame, true);
+        return true;
+    }
+    FlushPlaybackQueue();
 
     seekGeneration.fetch_add(1);
     std::shared_ptr<PushFifo> localPush = push;
@@ -1117,10 +1290,6 @@ bool Channel::SetPositionBytes(uint64_t bytes, bool flush)
     else if (localDecoder)
     {
         std::lock_guard lock(decoderMutex);
-        if (lengthKnown && frame > lengthFrames)
-        {
-            return Fail(BASS_ERROR_POSITION);
-        }
         if (!localDecoder->SeekFrame(frame))
         {
             return Fail(BASS_ERROR_POSITION);
@@ -1291,7 +1460,47 @@ QWORD Channel::FilePosition(DWORD mode)
 // ---------------------------------------------------------------------------
 // Syncs
 // ---------------------------------------------------------------------------
-void Channel::FireSync(DWORD baseType, DWORD data)
+static void DispatchSync(SyncEntry entry, DWORD handle, DWORD data, bool immediate)
+{
+    auto channel = Registry::Instance().Find(handle);
+    if (!channel || !Registry::Instance().FindSync(entry.handle)) return;
+    ChannelOp op(*channel, immediate ? ChannelOp::Admission::Wait : ChannelOp::Admission::Try);
+    if (!op)
+    {
+        if (!channel->closing && !immediate)
+            PostCallback([=] { DispatchSync(entry, handle, data, false); });
+        return;
+    }
+    if (!Registry::Instance().FindSync(entry.handle)) return;
+    if (entry.proc) entry.proc(entry.handle, handle, data, entry.user);
+    if (entry.OneTime())
+    {
+        Registry::Instance().RemoveSync(entry.handle);
+        std::lock_guard<decltype(channel->mutex)> lock(channel->mutex);
+        channel->pendingSyncs.erase(
+            std::remove_if(channel->pendingSyncs.begin(), channel->pendingSyncs.end(),
+                           [&](const SyncEntry& pending) { return pending.handle == entry.handle; }),
+            channel->pendingSyncs.end());
+    }
+}
+
+static void DispatchEndAndClose(DWORD handle, std::vector<SyncEntry> entries)
+{
+    auto channel = Registry::Instance().Find(handle);
+    if (!channel) return;
+    ChannelOp op(*channel, ChannelOp::Admission::Try);
+    if (!op) {
+        if (!channel->closing)
+            PostCallback([handle, entries = std::move(entries)]() mutable {
+                DispatchEndAndClose(handle, std::move(entries));
+            });
+        return;
+    }
+    for (const auto& entry : entries) DispatchSync(entry, handle, 0, true);
+    channel->Close();
+}
+
+void Channel::FireSync(DWORD baseType, DWORD data, bool immediate, bool autoClose)
 {
     std::vector<SyncEntry> matching;
     {
@@ -1317,39 +1526,24 @@ void Channel::FireSync(DWORD baseType, DWORD data)
         }
     }
 
+    if (autoClose)
+    {
+        PostCallback([h = handle, entries = std::move(matching)]() mutable {
+            DispatchEndAndClose(h, std::move(entries));
+        });
+        return;
+    }
     for (const auto& sync : matching)
     {
         SyncEntry entry = sync;
         const DWORD channelHandle = handle;
-        const bool oneTime = entry.OneTime();
-        PostCallback([entry, channelHandle, data, oneTime] {
-            if (!Registry::Instance().FindSync(entry.handle))
-            {
-                return;
-            }
-            if (!Registry::Instance().Find(channelHandle))
-            {
-                return;
-            }
-            if (entry.proc != nullptr)
-            {
-                entry.proc(entry.handle, channelHandle, data, entry.user);
-            }
-            if (oneTime)
-            {
-                Registry::Instance().RemoveSync(entry.handle);
-                if (auto channel = Registry::Instance().Find(channelHandle))
-                {
-                    std::lock_guard<decltype(channel->mutex)> lock(channel->mutex);
-                    channel->pendingSyncs.erase(
-                        std::remove_if(channel->pendingSyncs.begin(), channel->pendingSyncs.end(),
-                                       [&entry](const SyncEntry& pending) {
-                                           return pending.handle == entry.handle;
-                                       }),
-                        channel->pendingSyncs.end());
-                }
-            }
-        });
+        auto invoke = [entry, channelHandle, data, immediate] {
+            DispatchSync(entry, channelHandle, data, immediate);
+        };
+        if (immediate)
+            invoke();
+        else
+            PostCallback(std::move(invoke));
     }
 }
 
@@ -1381,20 +1575,8 @@ void Channel::CheckPosSyncs()
     {
         SyncEntry entry = sync;
         const DWORD channelHandle = handle;
-        const bool oneTime = entry.OneTime();
-        PostCallback([entry, channelHandle, oneTime] {
-            if (!Registry::Instance().FindSync(entry.handle) || !Registry::Instance().Find(channelHandle))
-            {
-                return;
-            }
-            if (entry.proc != nullptr)
-            {
-                entry.proc(entry.handle, channelHandle, static_cast<DWORD>(entry.param), entry.user);
-            }
-            if (oneTime)
-            {
-                Registry::Instance().RemoveSync(entry.handle);
-            }
+        PostCallback([entry, channelHandle] {
+            DispatchSync(entry, channelHandle, static_cast<DWORD>(entry.param), false);
         });
     }
 }
