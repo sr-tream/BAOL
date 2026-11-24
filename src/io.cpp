@@ -596,9 +596,7 @@ private:
     void DownloadThread()
     {
         currentWorker = this;
-        const std::string agent = Config().HasString(BASS_CONFIG_NET_AGENT)
-                                      ? Config().GetString(BASS_CONFIG_NET_AGENT)
-                                      : std::string("baol/0.1");
+        const std::string agent = Config().GetString(BASS_CONFIG_NET_AGENT).value_or("baol/0.1");
         cpr::Session session;
         session.SetUrl(cpr::Url{_url});
         session.SetRedirect(cpr::Redirect{true});

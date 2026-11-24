@@ -52,6 +52,50 @@ TEST_CASE("configuration options round-trip", "[api]")
     REQUIRE(BASS_GetConfigPtr(BASS_CONFIG_NET_PROXY) == nullptr);
 }
 
+TEST_CASE("config options enforce key type and access", "[api][config]")
+{
+    for (DWORD option : {2u, 0x1004u, 0xabcdeu, 0xffffffffu})
+    {
+        CHECK_FALSE(BASS_SetConfig(option, 73));
+        CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+        CHECK(BASS_GetConfig(option) == static_cast<DWORD>(-1));
+        CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+        CHECK_FALSE(BASS_SetConfigPtr(option, "unused"));
+        CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+        CHECK(BASS_GetConfigPtr(option) == nullptr);
+        CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    }
+    for (DWORD option : {BASS_CONFIG_NET_AGENT, BASS_CONFIG_BAOL_DEVICE})
+    {
+        CHECK_FALSE(BASS_SetConfig(option, 12));
+        CHECK(BASS_GetConfig(option) == static_cast<DWORD>(-1));
+        CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    }
+    CHECK_FALSE(BASS_SetConfigPtr(BASS_CONFIG_BAOL_LOOPBACK, "0"));
+    CHECK(BASS_GetConfigPtr(BASS_CONFIG_BUFFER) == nullptr);
+    CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    CHECK_FALSE(BASS_SetConfig(BASS_CONFIG_HANDLES, 100));
+    CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    auto before = BASS_GetConfig(BASS_CONFIG_HANDLES);
+    auto h = BASS_StreamCreate(44100, 1, BASS_STREAM_DECODE, STREAMPROC_PUSH, nullptr);
+    REQUIRE(h);
+    CHECK(BASS_ChannelSetFX(h, BASS_FX_VOLUME, 0) != 0);
+    CHECK(BASS_GetConfig(BASS_CONFIG_HANDLES) == before + 1);
+    CHECK(BASS_StreamFree(h));
+    CHECK(BASS_GetConfig(BASS_CONFIG_HANDLES) == before);
+    CHECK(BASS_SetConfigPtr(BASS_CONFIG_NET_PROXY, ""));
+    auto empty = static_cast<const char*>(BASS_GetConfigPtr(BASS_CONFIG_NET_PROXY));
+    CHECK((empty && empty[0] == '\0'));
+    CHECK_FALSE(BASS_SetConfigPtr(BASS_CONFIG_NET_PROXY, nullptr));
+    CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
+    CHECK(BASS_GetConfigPtr(BASS_CONFIG_NET_PROXY) == nullptr);
+    CHECK(BASS_ErrorGetCode() == BASS_OK);
+    CHECK(BASS_SetConfigPtr(BASS_CONFIG_BAOL_DEVICE, ""));
+    CHECK(BASS_GetConfigPtr(BASS_CONFIG_BAOL_DEVICE) != nullptr);
+    CHECK(BASS_SetConfigPtr(BASS_CONFIG_BAOL_DEVICE, nullptr));
+    CHECK(BASS_GetConfigPtr(BASS_CONFIG_BAOL_DEVICE) == nullptr);
+}
+
 TEST_CASE("device enumeration exposes the no-sound device at index 0", "[api][device]")
 {
     BASS_DEVICEINFO info{};

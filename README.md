@@ -92,14 +92,14 @@ Verified build matrix (Linux host):
 
 | target | status |
 |---|---|
-| Linux x86_64 (GCC, Ninja) | 71/71 pass (static, shared, ASan+UBSan); TSan with the null driver: 70 pass, 1 capture test skipped |
+| Linux x86_64 (GCC, Ninja) | 76/76 pass (static, shared, ASan+UBSan); TSan with the null driver: 75 pass, 1 capture test skipped |
 | Linux x86_64, shared `libBAOL.so` | builds, tests pass, 83 exported `BASS_*` symbols (82 BASS + the BAOL render extension) |
 | Windows x64, clang-cl + MSVC 14.52 + SDK 10.0.26100 (`/opt/msvc`) | `BAOL.lib` (pe-x86-64) |
 | Windows x86_64, llvm-mingw (`/opt/llvm-mingw`) | `libBAOL.a` (pe-x86-64) |
 | Windows i686, MXE (`/mxe`, GCC) | `libBAOL.a` (pe-i386) |
 | macOS arm64 / x86_64, cross with SDK + `ld64.lld` | `libBAOL.a` (mach-o arm64 / x86-64) |
-| Windows 11 ARM64 (real hardware, llvm-mingw) | 70 pass, 1 capture test skipped with the null driver |
-| macOS 27.2 arm64 (real hardware, Apple Silicon) | 70 pass, 1 capture test skipped with the null driver |
+| Windows 11 ARM64 (real hardware, llvm-mingw) | 75 pass, 1 capture test skipped with the null driver |
+| macOS 27.2 arm64 (real hardware, Apple Silicon) | 75 pass, 1 capture test skipped with the null driver |
 
 Cross builds do not run tests (there is no target execution environment); only
 the library target is built there (`BAOL_BUILD_TESTS=OFF` in the presets).
@@ -153,6 +153,11 @@ something else in BASS:
 `BASS_GetConfig`, `BASS_SetConfigPtr`, `BASS_GetConfigPtr`, `BASS_GetVersion`,
 `BASS_ErrorGetCode`, `BASS_Set3DFactors`, `BASS_Get3DFactors`,
 `BASS_Set3DPosition`, `BASS_Get3DPosition`, `BASS_Apply3D`.
+
+Configuration keys are limited to the options declared in `bass.h`.
+An unknown key or a key passed to the wrong accessor reports
+`BASS_ERROR_ILLPARAM`. `BASS_CONFIG_HANDLES` is read-only and counts live
+channels, not FX or sync handles.
 
 ### Streams
 `BASS_StreamCreate` (`STREAMPROC_PUSH`, `STREAMPROC_DUMMY` and user `STREAMPROC`),
@@ -426,7 +431,7 @@ sensible reference output to match. BAOL implements the documented, stable
 
 ## Tests
 
-71 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
+76 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
 and against the shared `libBAOL.so`):
 
 ```bash

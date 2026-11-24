@@ -92,6 +92,24 @@ bool SetAttributeValue(Channel& channel, DWORD attrib, float value)
 extern "C"
 {
 #ifdef BAOL_TEST_PROBES
+    DWORD BASSDEF(BAOL_TestCost)(DWORD metric)
+    {
+        using namespace baol::impl;
+        return metric == 0 ? snapshotGrowths.load() :
+               metric == 1 ? ringQueries.load() : fifoBytesRelocated.load();
+    }
+    BOOL BASSDEF(BAOL_TestInlineQueue)(DWORD handle)
+    {
+        auto c = baol::impl::FindChannel(handle);
+        if (!c) return FALSE;
+        std::lock_guard lock(c->mutex);
+        const auto base = reinterpret_cast<uintptr_t>(c.get());
+        auto inside = [&](auto* p) {
+            return reinterpret_cast<uintptr_t>(p) - base < sizeof(*c);
+        };
+        return c->queuedBuffers != 0 && inside(&c->queuedFrames.front()) &&
+               inside(c->alBuffers.data()) && inside(c->freeBuffers.data());
+    }
     // Test-only snapshot; not part of either public header.
     int BASSDEF(BAOL_TestActiveOps)(DWORD handle)
     {

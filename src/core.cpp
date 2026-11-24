@@ -26,6 +26,7 @@ int& ErrorSlot()
 // ---------------------------------------------------------------------------
 ConfigStore::ConfigStore()
 {
+    for (auto& slot : _values) std::atomic_init(&slot, DWORD{0});
     _values[BASS_CONFIG_BUFFER] = kDefaultBufferMs;
     _values[BASS_CONFIG_UPDATEPERIOD] = kDefaultUpdatePeriodMs;
     _values[BASS_CONFIG_GVOL_STREAM] = 10000;
@@ -34,7 +35,7 @@ ConfigStore::ConfigStore()
     _values[BASS_CONFIG_NET_PREBUF] = kDefaultNetPrebuf;
     _values[BASS_CONFIG_3DALGORITHM] = BASS_3DALG_DEFAULT;
     _values[BASS_CONFIG_FLOAT] = 0;
-    _values[BASS_CONFIG_BAOL_LENGTH_WAIT] = kDefaultLengthWaitMs;
+    Set(BASS_CONFIG_BAOL_LENGTH_WAIT, kDefaultLengthWaitMs);
     _values[BASS_CONFIG_REC_BUFFER] = kDefaultBufferMs;
 }
 
@@ -44,25 +45,10 @@ ConfigStore& Config()
     return store;
 }
 
-DWORD ConfigStore::Get(DWORD option) const
+namespace
 {
-    std::lock_guard lock(_mutex);
-    if (auto it = _values.find(option); it != _values.end())
-    {
-        return it->second;
-    }
-    return 0;
-}
-
-bool ConfigStore::Set(DWORD option, DWORD value)
+int NumericSlot(DWORD option)
 {
-    std::lock_guard lock(_mutex);
-    if (option >= 0x1000 && option <= 0x1FFF)
-    {
-        // BAOL-only numeric options (reserved range).
-        _values[option] = value;
-        return true;
-    }
     switch (option)
     {
         case BASS_CONFIG_BUFFER:
@@ -82,41 +68,72 @@ bool ConfigStore::Set(DWORD option, DWORD value)
         case BASS_CONFIG_NET_SEEK:
         case BASS_CONFIG_AM_DISABLE:
         case BASS_CONFIG_DEV_PERIOD:
-            _values[option] = value;
-            return true;
-        default:
-            // Accepted but unused, so that portable client code does not fail.
-            _values[option] = value;
-            return true;
+            return static_cast<int>(option);
+        case BASS_CONFIG_BAOL_LENGTH_WAIT: return BASS_CONFIG_AM_DISABLE + 1;
+        case BASS_CONFIG_BAOL_LOOPBACK: return BASS_CONFIG_AM_DISABLE + 2;
+        default: return -1;
     }
+}
+
+int StringSlot(DWORD option)
+{
+    switch (option)
+    {
+        case BASS_CONFIG_NET_AGENT: return 0;
+        case BASS_CONFIG_NET_PROXY: return 1;
+        case BASS_CONFIG_BAOL_DEVICE: return 2;
+        case BASS_CONFIG_BAOL_NULL_DEVICE: return 3;
+        default: return -1;
+    }
+}
+} // namespace
+
+DWORD ConfigStore::Get(DWORD option) const
+{
+    if (option == BASS_CONFIG_HANDLES) return Registry::Instance().Handles();
+    const int slot = NumericSlot(option);
+    if (slot < 0)
+    {
+        SetError(BASS_ERROR_ILLPARAM);
+        return static_cast<DWORD>(-1);
+    }
+    return _values[slot].load(std::memory_order_relaxed);
+}
+
+bool ConfigStore::Set(DWORD option, DWORD value)
+{
+    const int slot = NumericSlot(option);
+    if (slot < 0) return Fail(BASS_ERROR_ILLPARAM);
+    _values[slot].store(value, std::memory_order_relaxed);
+    return true;
 }
 
 bool ConfigStore::SetString(DWORD option, const void* value)
 {
-    std::lock_guard lock(_mutex);
-    if (value == nullptr)
+    const int slot = StringSlot(option);
+    if (slot < 0) return Fail(BASS_ERROR_ILLPARAM);
+    std::lock_guard lock(_stringMutex);
+    if (!value)
     {
-        _strings.erase(option);
-        return true;
+        _strings[slot].reset();
+        // The reference clears these pointers but reports ILLPARAM for null.
+        if (option == BASS_CONFIG_NET_AGENT || option == BASS_CONFIG_NET_PROXY)
+            return Fail(BASS_ERROR_ILLPARAM);
     }
-    _strings[option] = static_cast<const char*>(value);
+    else _strings[slot] = static_cast<const char*>(value);
     return true;
 }
 
-std::string ConfigStore::GetString(DWORD option) const
+std::optional<std::string> ConfigStore::GetString(DWORD option) const
 {
-    std::lock_guard lock(_mutex);
-    if (auto it = _strings.find(option); it != _strings.end())
+    const int slot = StringSlot(option);
+    if (slot < 0)
     {
-        return it->second;
+        SetError(BASS_ERROR_ILLPARAM);
+        return std::nullopt;
     }
-    return {};
-}
-
-bool ConfigStore::HasString(DWORD option) const
-{
-    std::lock_guard lock(_mutex);
-    return _strings.find(option) != _strings.end();
+    std::lock_guard lock(_stringMutex);
+    return _strings[slot];
 }
 
 // ---------------------------------------------------------------------------
@@ -214,14 +231,23 @@ ChannelPtr Registry::Remove(DWORD handle)
 
 std::vector<ChannelPtr> Registry::Snapshot() const
 {
-    std::lock_guard lock(_mutex);
     std::vector<ChannelPtr> out;
+    SnapshotInto(out);
+    return out;
+}
+
+void Registry::SnapshotInto(std::vector<ChannelPtr>& out) const
+{
+    out.clear(); // release previous strong references outside the registry lock
+    std::lock_guard lock(_mutex);
+#ifdef BAOL_TEST_PROBES
+    if (out.capacity() < _channels.size()) ++snapshotGrowths;
+#endif
     out.reserve(_channels.size());
     for (const auto& [handle, channel] : _channels)
     {
         out.push_back(channel);
     }
-    return out;
 }
 
 DWORD Registry::AddFx(std::shared_ptr<Fx> fx)
@@ -291,7 +317,7 @@ std::shared_ptr<SyncEntry> Registry::RemoveSync(DWORD handle)
 DWORD Registry::Handles()
 {
     std::lock_guard lock(_mutex);
-    return static_cast<DWORD>(_channels.size() + _fx.size() + _syncs.size());
+    return static_cast<DWORD>(_channels.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +326,7 @@ DWORD Registry::Handles()
 size_t PushFifo::Level()
 {
     std::lock_guard lock(_mutex);
-    return _data.size() - _readPos;
+    return _used;
 }
 
 size_t PushFifo::Limit()
@@ -322,62 +348,78 @@ size_t PushFifo::Put(const void* data, size_t bytes)
         return Level();
     }
     std::lock_guard lock(_mutex);
-    const size_t level = _data.size() - _readPos;
-    if (level + bytes > _limit)
+    if (_used > _limit || bytes > _limit - _used)
     {
         return static_cast<size_t>(-1);
     }
-    // Compact once the consumed prefix dominates, so the buffer cannot grow
-    // without bound while the stream is being drained.
-    if (_readPos > 0 && (_readPos >= 64 * 1024 || _readPos * 2 >= _data.size()))
+    const size_t needed = _used + bytes;
+    if (needed > _data.size())
     {
-        _data.erase(_data.begin(), _data.begin() + static_cast<std::ptrdiff_t>(_readPos));
+        const size_t grown = _data.size() > _limit / 2 ? _limit : 2 * _data.size();
+        size_t cap = std::max(needed, grown);
+        // Keep the S16 read cursor aligned even after wrapping. The logical
+        // byte limit still applies to writes (and may itself be odd).
+        if (cap > _data.max_size() - 1) return static_cast<size_t>(-1);
+        cap += cap & 1;
+        std::vector<uint8_t> replacement(cap);
+        if (_used)
+        {
+            const size_t n = std::min(_used, _data.size() - _readPos);
+            std::memcpy(replacement.data(), _data.data() + _readPos, n);
+            std::memcpy(replacement.data() + n, _data.data(), _used - n);
+        }
+#ifdef BAOL_TEST_PROBES
+        fifoBytesRelocated += static_cast<unsigned>(_used);
+#endif
+        _data.swap(replacement);
         _readPos = 0;
     }
     const auto* src = static_cast<const uint8_t*>(data);
-    _data.insert(_data.end(), src, src + bytes);
-    return _data.size() - _readPos;
+    const size_t tail = (_readPos + _used) % _data.size();
+    const size_t n = std::min(bytes, _data.size() - tail);
+    std::memcpy(_data.data() + tail, src, n);
+    std::memcpy(_data.data(), src + n, bytes - n);
+    return _used = needed;
 }
 
 size_t PushFifo::TakeFloat(float* dst, size_t frames, uint32_t chans, bool isFloat)
 {
     std::lock_guard lock(_mutex);
     const size_t bytesPerFrame = (isFloat ? 4u : 2u) * chans;
-    const size_t level = _data.size() - _readPos;
-    size_t want = std::min(frames * bytesPerFrame, level);
-    want -= want % bytesPerFrame;
+    const size_t want = std::min(frames, _used / bytesPerFrame) * bytesPerFrame;
     if (want == 0)
     {
         return 0;
     }
     const size_t frameCount = want / bytesPerFrame;
-    const uint8_t* src = _data.data() + _readPos;
+    const size_t first = std::min(want, _data.size() - _readPos);
     if (isFloat)
     {
-        std::memcpy(dst, src, want);
+        std::memcpy(dst, _data.data() + _readPos, first);
+        std::memcpy(reinterpret_cast<uint8_t*>(dst) + first, _data.data(), want - first);
     }
     else
     {
-        const auto* in = reinterpret_cast<const int16_t*>(src);
-        const size_t samples = frameCount * chans;
-        for (size_t i = 0; i < samples; ++i)
-        {
-            dst[i] = static_cast<float>(in[i]) * (1.0f / 32768.0f);
-        }
+        auto convert = [&dst](const uint8_t* src, size_t n) {
+            for (size_t i = 0; i < n; i += sizeof(int16_t))
+            {
+                int16_t sample;
+                std::memcpy(&sample, src + i, sizeof(sample));
+                *dst++ = sample * (1.0f / 32768.0f);
+            }
+        };
+        convert(_data.data() + _readPos, first);
+        convert(_data.data(), want - first);
     }
-    _readPos += want;
-    if (_readPos >= _data.size())
-    {
-        _data.clear();
-        _readPos = 0;
-    }
+    _used -= want;
+    _readPos = _used ? (_readPos + want) % _data.size() : 0;
     return frameCount;
 }
 
 void PushFifo::Clear()
 {
     std::lock_guard lock(_mutex);
-    _data.clear();
+    _used = 0;
     _readPos = 0;
 }
 

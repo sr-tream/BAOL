@@ -20,6 +20,7 @@
 #include <AL/al.h>
 #include <AL/alc.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -29,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -78,9 +80,10 @@ inline bool Fail(int code)
 // ---------------------------------------------------------------------------
 class ConfigStore
 {
-    mutable std::mutex _mutex;
-    std::unordered_map<DWORD, DWORD> _values;
-    std::unordered_map<DWORD, std::string> _strings;
+    // Direct slots for the standard numeric IDs, plus two BAOL extensions.
+    std::array<std::atomic<DWORD>, BASS_CONFIG_AM_DISABLE + 3> _values;
+    mutable std::mutex _stringMutex;
+    std::array<std::optional<std::string>, 4> _strings;
 
 public:
     ConfigStore();
@@ -88,9 +91,14 @@ public:
     DWORD Get(DWORD option) const;
     bool Set(DWORD option, DWORD value);
     bool SetString(DWORD option, const void* value);
-    std::string GetString(DWORD option) const;
-    bool HasString(DWORD option) const;
+    std::optional<std::string> GetString(DWORD option) const;
 };
+
+#ifdef BAOL_TEST_PROBES
+// Counters for bounded steady-state workloads (never part of release builds
+// with BAOL_BUILD_TESTS=OFF).
+inline std::atomic<unsigned> snapshotGrowths{}, ringQueries{}, fifoBytesRelocated{};
+#endif
 
 ConfigStore& Config();
 
@@ -223,8 +231,9 @@ std::unique_ptr<Decoder> CreateStreamProcDecoder(DWORD handle,
 class PushFifo
 {
     mutable std::mutex _mutex;
-    std::vector<uint8_t> _data;  // valid bytes are [_readPos, _data.size())
+    std::vector<uint8_t> _data;  // allocated byte ring, grown on demand
     size_t _readPos = 0;
+    size_t _used = 0;
     size_t _limit;
 
 public:
@@ -466,9 +475,11 @@ public:
 
     // ---- playback bookkeeping
     ALuint alSource = 0;
-    std::vector<ALuint> alBuffers;
-    std::vector<ALuint> freeBuffers;
-    std::deque<size_t> queuedFrames;
+    static constexpr size_t kMaxAlBuffers = 8;
+    std::array<ALuint, kMaxAlBuffers> alBuffers{}, freeBuffers{};
+    size_t ownedBuffers = 0, freeCount = 0;
+    std::array<size_t, kMaxAlBuffers> queuedFrames{};
+    size_t queueHead = 0;
     size_t queuedBuffers = 0;
     std::atomic<size_t> chunkFrames{1024};
     size_t targetBuffers = 4;
@@ -557,7 +568,7 @@ public:
     bool Stop();
     bool Start();
     int IsActive();
-    void ServiceAudio();
+    void ServiceAudio(bool background = false);
     void ApplySlides(uint64_t nowUs);
     void ApplyFx(float* frames, size_t frameCount);
     void ApplyAlState();
@@ -652,6 +663,7 @@ public:
     ChannelPtr Find(DWORD handle) const;
     ChannelPtr Remove(DWORD handle);
     std::vector<ChannelPtr> Snapshot() const;
+    void SnapshotInto(std::vector<ChannelPtr>& out) const;
 
     DWORD AddFx(std::shared_ptr<Fx> fx);
     std::shared_ptr<Fx> FindFx(DWORD handle) const;

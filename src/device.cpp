@@ -78,11 +78,7 @@ std::string DefaultAlcDeviceName()
 
 std::string NullDeviceName()
 {
-    if (Config().HasString(BASS_CONFIG_BAOL_NULL_DEVICE))
-    {
-        return Config().GetString(BASS_CONFIG_BAOL_NULL_DEVICE);
-    }
-    return "No Output";
+    return Config().GetString(BASS_CONFIG_BAOL_NULL_DEVICE).value_or("No Output");
 }
 }  // namespace
 
@@ -129,9 +125,9 @@ bool DeviceImpl::Init(int device, DWORD freq, DWORD flags, const void* dsguid)
     {
         wanted = NullDeviceName();
     }
-    else if (Config().HasString(BASS_CONFIG_BAOL_DEVICE))
+    else if (auto name = Config().GetString(BASS_CONFIG_BAOL_DEVICE))
     {
-        wanted = Config().GetString(BASS_CONFIG_BAOL_DEVICE);
+        wanted = *name;
     }
 
     // Offline rendering: OpenAL-Soft's loopback device mixes on demand and never
@@ -422,6 +418,7 @@ void DeviceImpl::StopFeeder()
 
 void DeviceImpl::FeederLoop()
 {
+    std::vector<ChannelPtr> channels;
     while (!_feederStop.load())
     {
         std::this_thread::sleep_for(std::chrono::microseconds(kFeederTickUs));
@@ -432,7 +429,8 @@ void DeviceImpl::FeederLoop()
 
         if (_gainDirty.exchange(false))
         {
-            for (const auto& channel : Registry::Instance().Snapshot())
+            Registry::Instance().SnapshotInto(channels);
+            for (const auto& channel : channels)
             {
                 if (!channel)
                 {
@@ -444,6 +442,7 @@ void DeviceImpl::FeederLoop()
                     channel->ApplyAlState();
                 }
             }
+            channels.clear();
         }
 
         ApplyListenerIfDirty();
@@ -453,15 +452,16 @@ void DeviceImpl::FeederLoop()
             continue;
         }
 
-        const auto channels = Registry::Instance().Snapshot();
+        Registry::Instance().SnapshotInto(channels);
         for (const auto& channel : channels)
         {
             if (!channel)
             {
                 continue;
             }
-            channel->ServiceAudio();
+            channel->ServiceAudio(true);
         }
+        channels.clear();
 
         DrainCallbacks();
     }
@@ -519,6 +519,7 @@ extern "C"
 
     BOOL BASSDEF(BASS_SetConfig)(DWORD option, DWORD value)
     {
+        SetError(BASS_OK);
         const bool ok = Config().Set(option, value);
         if (option == BASS_CONFIG_GVOL_STREAM)
         {
@@ -529,19 +530,22 @@ extern "C"
 
     DWORD BASSDEF(BASS_GetConfig)(DWORD option)
     {
+        SetError(BASS_OK);
         return Config().Get(option);
     }
 
     BOOL BASSDEF(BASS_SetConfigPtr)(DWORD option, const void* value)
     {
+        SetError(BASS_OK);
         return Config().SetString(option, value) ? TRUE : FALSE;
     }
 
     const void* BASSDEF(BASS_GetConfigPtr)(DWORD option)
     {
-        static thread_local std::string storage;
+        SetError(BASS_OK);
+        static thread_local std::optional<std::string> storage;
         storage = Config().GetString(option);
-        return storage.empty() ? nullptr : storage.c_str();
+        return storage ? storage->c_str() : nullptr;
     }
 
     BOOL BASSDEF(BASS_GetDeviceInfo)(DWORD device, BASS_DEVICEINFO* info)

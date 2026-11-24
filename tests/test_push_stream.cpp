@@ -1,6 +1,7 @@
 // Push ("STREAMPROC_PUSH") streams: the low-latency path used for voice chat and
 // other streamed PCM, including BASS_StreamPutData / BASS_DATA_AVAILABLE
 // buffer accounting.
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -301,6 +302,88 @@ TEST_CASE("a playing stream may free itself from its STREAMPROC", "[push][lifeti
 }
 
 extern "C" int BASSDEF(BAOL_TestActiveOps)(DWORD);
+extern "C" DWORD BASSDEF(BAOL_TestCost)(DWORD);
+extern "C" BOOL BASSDEF(BAOL_TestInlineQueue)(DWORD);
+
+namespace
+{
+DWORD CALLBACK CountBlocks(HSTREAM, void* buf, DWORD n, void* user)
+{
+    std::memset(buf, 0, n);
+    ++*static_cast<std::atomic<unsigned>*>(user);
+    return n;
+}
+}
+
+TEST_CASE("exclusive section does not starve another feeder channel", "[perf][lock]")
+{
+    std::atomic<unsigned> calls{0};
+    bass_test::Device device(0, kRate);
+    auto a = BASS_StreamCreate(kRate, 1, 0, &CountBlocks, &calls);
+    REQUIRE(a);
+    REQUIRE(BASS_ChannelPlay(a, FALSE));
+    DWORD flags = 0;
+    SECTION("decode channel") { flags = BASS_STREAM_DECODE; }
+    SECTION("playback channel") {}
+    auto b = BASS_StreamCreate(kRate, 1, flags, STREAMPROC_PUSH, nullptr);
+    REQUIRE(b);
+    REQUIRE(BASS_ChannelLock(b, TRUE));
+    const unsigned baseline = calls.load();
+    const bool progressed = fixtures::WaitFor([&] { return calls.load() >= baseline + 12; }, 1500);
+    REQUIRE(BASS_ChannelLock(b, FALSE));
+    REQUIRE(progressed);
+}
+
+TEST_CASE("stable local playback has bounded feeder bookkeeping", "[perf]")
+{
+    std::atomic<unsigned> calls{0};
+    bass_test::Device device(0, kRate);
+    auto h = BASS_StreamCreate(kRate, 1, 0, &CountBlocks, &calls);
+    REQUIRE(h);
+    REQUIRE(BASS_ChannelPlay(h, FALSE));
+    REQUIRE(fixtures::WaitFor([&] { return calls.load() >= 16; }));
+    const auto growths = BAOL_TestCost(0), queries = BAOL_TestCost(1);
+    const auto base = calls.load();
+    REQUIRE(fixtures::WaitFor([&] { return calls.load() >= base + 12; }));
+    CHECK(BAOL_TestCost(0) - growths == 0);
+    CHECK(BAOL_TestCost(1) - queries == 0);
+    CHECK(BAOL_TestInlineQueue(h));
+}
+
+TEST_CASE("push backlog stays ordered without relocating unread bytes", "[perf][push]")
+{
+    const auto pcm = MakeSine(131072);
+    auto h = BASS_StreamCreate(kRate, 1, BASS_STREAM_DECODE, STREAMPROC_PUSH, nullptr);
+    REQUIRE(h);
+    constexpr DWORD batch = 65536;
+    REQUIRE(BASS_StreamPutData(h, pcm.data(), 3 * batch) == 3 * batch);
+    const auto base = BAOL_TestCost(2);
+    std::vector<int16_t> out(pcm.size());
+    REQUIRE(BASS_ChannelGetData(h, out.data(), batch) == batch);
+    REQUIRE(BASS_StreamPutData(h, pcm.data() + 3 * batch / 2, batch) == 3 * batch);
+    CHECK(BAOL_TestCost(2) - base == 0);
+    REQUIRE(BASS_ChannelGetData(h, out.data() + batch / 2, 3 * batch) == 3 * batch);
+    CHECK(out == pcm);
+    REQUIRE(BASS_StreamFree(h));
+}
+
+TEST_CASE("float push data survives split samples and growth of a wrapped FIFO", "[push][perf]")
+{
+    const std::array<float, 9> input{0.5f, -0.25f, 0.125f, -0.75f, 0.875f,
+                                     0.25f, 0.75f, -0.125f, -0.875f};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(input.data());
+    auto h = BASS_StreamCreate(kRate, 1, BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT, STREAMPROC_PUSH, nullptr);
+    REQUIRE(h);
+    std::array<float, 9> out{};
+    REQUIRE(BASS_StreamPutData(h, bytes, 13) == 13);
+    REQUIRE(BASS_ChannelGetData(h, out.data(), 8) == 8);
+    REQUIRE(BASS_StreamPutData(h, bytes + 13, 9) == 14);
+    REQUIRE(BASS_ChannelGetData(h, out.data() + 2, 4) == 4);
+    REQUIRE(BASS_StreamPutData(h, bytes + 22, 14) == 24);
+    REQUIRE(BASS_ChannelGetData(h, out.data() + 3, 24) == 24);
+    REQUIRE(out == input);
+    REQUIRE(BASS_StreamFree(h));
+}
 
 TEST_CASE("a self-free drains after an operation admitted on another thread", "[lifetime][concurrency]")
 {

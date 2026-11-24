@@ -12,7 +12,6 @@ namespace baol::impl
 
 namespace
 {
-constexpr size_t kMaxAlBuffers = 8;
 
 void BassToAl3(const Vec3& v, float out[3])
 {
@@ -116,9 +115,7 @@ void Channel::FinishClose()
         else
         {
             alSource = 0;
-            alBuffers.clear();
-            freeBuffers.clear();
-            queuedFrames.clear();
+            ownedBuffers = freeCount = queueHead = 0;
             queuedBuffers = 0;
         }
         for (const auto& sync : syncs)
@@ -175,21 +172,22 @@ bool Channel::CreateAlSource()
             return Fail(BASS_ERROR_MEM);
         }
 
-        alBuffers.assign(kMaxAlBuffers, 0);
+        alBuffers.fill(0);
         alGenBuffers(static_cast<ALsizei>(alBuffers.size()), alBuffers.data());
         if (alGetError() != AL_NO_ERROR)
         {
             alDeleteSources(1, &alSource);
             alSource = 0;
-            alBuffers.clear();
             return Fail(BASS_ERROR_MEM);
         }
+        ownedBuffers = alBuffers.size();
 
         alSourcei(alSource, AL_SOURCE_RELATIVE, AL_TRUE);
         alSourcef(alSource, AL_ROLLOFF_FACTOR, 0.0f);
         alGetError();
         freeBuffers = alBuffers;
-        queuedFrames.clear();
+        freeCount = ownedBuffers;
+        queueHead = 0;
         queuedBuffers = 0;
     }
 
@@ -212,9 +210,7 @@ void Channel::DestroyAlObjects()
     if (!device.Initialized())
     {
         alSource = 0;
-        alBuffers.clear();
-        freeBuffers.clear();
-        queuedFrames.clear();
+        ownedBuffers = freeCount = queueHead = 0;
         queuedBuffers = 0;
         return;
     }
@@ -230,14 +226,13 @@ void Channel::DestroyAlObjects()
         alDeleteSources(1, &alSource);
         alSource = 0;
     }
-    if (!alBuffers.empty())
+    if (ownedBuffers)
     {
-        alDeleteBuffers(static_cast<ALsizei>(alBuffers.size()), alBuffers.data());
-        alBuffers.clear();
+        alDeleteBuffers(static_cast<ALsizei>(ownedBuffers), alBuffers.data());
+        ownedBuffers = 0;
     }
     alGetError();
-    freeBuffers.clear();
-    queuedFrames.clear();
+    freeCount = queueHead = 0;
     queuedBuffers = 0;
 }
 
@@ -294,6 +289,9 @@ size_t Channel::RingFree()
 
 size_t Channel::RingAvailable()
 {
+#ifdef BAOL_TEST_PROBES
+    ++ringQueries;
+#endif
     std::lock_guard lock(ringMutex);
     return ringCount;
 }
@@ -314,6 +312,7 @@ size_t Channel::RingTake(float* dst, size_t frames)
     }
     ringHead = (ringHead + n) % ringCapacity;
     ringCount -= n;
+    if (isNetwork() && ringCapacity - ringCount >= chunkFrames.load()) pumpCv.notify_one();
     return n;
 }
 
@@ -717,7 +716,8 @@ bool Channel::Stop()
         }
     }
     freeBuffers = alBuffers;
-    queuedFrames.clear();
+    freeCount = ownedBuffers;
+    queueHead = 0;
     queuedBuffers = 0;
     state = BASS_ACTIVE_STOPPED;
     seekGeneration.fetch_add(1);
@@ -765,14 +765,14 @@ int Channel::IsActive()
 // ---------------------------------------------------------------------------
 // Feeder side
 // ---------------------------------------------------------------------------
-void Channel::ServiceAudio()
+void Channel::ServiceAudio(bool background)
 {
-    ChannelOp op(*this);
-    if (!op) return;
     if (isDecode || isRecord)
     {
         return;
     }
+    ChannelOp op(*this, !background);
+    if (!op) return;
     auto& device = DeviceImpl::Instance();
     if (!device.Initialized())
     {
@@ -810,17 +810,15 @@ void Channel::ServiceAudio()
         {
             ALuint buffer = 0;
             alSourceUnqueueBuffers(alSource, 1, &buffer);
-            if (buffer != 0)
+            if (buffer == 0) break;
+            if (freeCount < ownedBuffers)
             {
-                freeBuffers.push_back(buffer);
-            }
-            if (!queuedFrames.empty())
-            {
-                framesPlayed += queuedFrames.front();
-                queuedFrames.pop_front();
+                freeBuffers[freeCount++] = buffer;
             }
             if (queuedBuffers > 0)
             {
+                framesPlayed += queuedFrames[queueHead];
+                queueHead = (queueHead + 1) % kMaxAlBuffers;
                 --queuedBuffers;
             }
         }
@@ -833,16 +831,10 @@ void Channel::ServiceAudio()
         PumpSource(false);
     }
 
-    if (RingAvailable() > 0 && (ringCapacity - RingAvailable()) >= chunkFrames.load())
-    {
-        std::lock_guard lock(ringMutex);
-        pumpCv.notify_one();
-    }
-
     // 3. Queue new buffers.
     bool queued = false;
     const size_t chunk = chunkFrames.load();
-    while (queuedBuffers < targetBuffers && !freeBuffers.empty())
+    while (queuedBuffers < targetBuffers && freeCount)
     {
         const size_t got = RingTake(scratchFloat.data(), chunk);
         if (got == 0)
@@ -866,7 +858,7 @@ void Channel::ServiceAudio()
             format = AlFormatFor(chans) != 0 ? AlFormatFor(chans) : AL_FORMAT_STEREO16;
         }
 
-        const ALuint buffer = freeBuffers.back();
+        const ALuint buffer = freeBuffers[freeCount - 1];
         bool ok = false;
         {
             AlLock alLock(device);
@@ -881,8 +873,8 @@ void Channel::ServiceAudio()
             RingPush(scratchFloat.data(), got);  // put the audio back, retry next tick
             break;
         }
-        freeBuffers.pop_back();
-        queuedFrames.push_back(got);
+        --freeCount;
+        queuedFrames[(queueHead + queuedBuffers) % kMaxAlBuffers] = got;
         framesFed += got;
         ++queuedBuffers;
         queued = true;
@@ -953,9 +945,9 @@ size_t Channel::BufferedFrames()
     // a caller bounding its latency would see neither of them.
     std::lock_guard<decltype(mutex)> lock(mutex);
     size_t total = 0;
-    for (size_t frames : queuedFrames)
+    for (size_t i = 0; i < queuedBuffers; ++i)
     {
-        total += frames;
+        total += queuedFrames[(queueHead + i) % kMaxAlBuffers];
     }
     std::lock_guard ringLock(ringMutex);
     return total + ringCount;
@@ -1105,7 +1097,8 @@ bool Channel::SetPositionBytes(uint64_t bytes, bool flush)
         }
     }
     freeBuffers = alBuffers;
-    queuedFrames.clear();
+    freeCount = ownedBuffers;
+    queueHead = 0;
     queuedBuffers = 0;
     RingClear();
 
