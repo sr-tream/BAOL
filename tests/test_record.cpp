@@ -158,6 +158,95 @@ TEST_CASE("record callback returning FALSE stops recording", "[record]")
 }
 
 extern "C" int BASSDEF(BAOL_TestOpenCaptures)();
+extern "C" void BASSDEF(BAOL_TestDefaultInput)(const char*);
+extern "C" void BASSDEF(BAOL_TestSilentInputOnce)();
+extern "C" void BASSDEF(BAOL_TestFailCaptureLaunch)();
+extern "C" DWORD BASSDEF(BAOL_TestInputWatchCount)(DWORD);
+
+TEST_CASE("default input monitor is independent and keeps the recording handle", "[record][input-watch]")
+{
+    bass_test::Device device(0);
+    RecordSink sink;
+    struct Cleanup {
+        ~Cleanup() {
+            BASS_RecordFree();
+            BAOL_TestDefaultInput(nullptr);
+            BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 1);
+            BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT, 1);
+        }
+    } cleanup;
+    const auto starts = BAOL_TestInputWatchCount(0);
+    SECTION("disabled")
+    {
+        REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 0));
+        REQUIRE(BASS_RecordInit(-1));
+        REQUIRE(BAOL_TestInputWatchCount(0) == starts);
+    }
+    SECTION("explicit microphone")
+    {
+        if (!CaptureAvailable()) SKIP("no capture device");
+        REQUIRE(BASS_RecordInit(0));
+        REQUIRE(BAOL_TestInputWatchCount(0) == starts);
+    }
+    SECTION("failed replacement retains input; successful replacement keeps callback")
+    {
+        REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT, 0));
+        BAOL_TestDefaultInput(""); // open the actual backend default
+        REQUIRE(BASS_RecordInit(-1));
+        REQUIRE(BAOL_TestInputWatchCount(0) == starts + 1);
+        BASS_DEVICEINFO info{};
+        if (!BASS_RecordGetDeviceInfo(0, &info)) SKIP("no capture device");
+        const std::string available = info.name;
+        const auto before = BAOL_TestOpenCaptures();
+        auto h = BASS_RecordStart(48000, 1, MAKELONG(0, 20), &RecordSink::Proc, &sink);
+        REQUIRE(h);
+        if (!fixtures::WaitFor([&] { return sink.calls.load() > 0; }, 2000))
+            SKIP("capture device produced no samples");
+        const auto failures = BAOL_TestInputWatchCount(2);
+        BAOL_TestDefaultInput("BAOL nonexistent capture endpoint");
+        REQUIRE(fixtures::WaitFor([&] { return BAOL_TestInputWatchCount(2) > failures; }, 6000));
+        const auto n = sink.calls.load();
+        REQUIRE(fixtures::WaitFor([&] { return sink.calls.load() > n; }));
+        const auto switches = BAOL_TestInputWatchCount(1);
+        const auto beforeTimeout = BAOL_TestInputWatchCount(2);
+        BAOL_TestSilentInputOnce(); // first replacement opens but returns no samples
+        BAOL_TestDefaultInput(available.c_str());
+        REQUIRE(fixtures::WaitFor([&] { return BAOL_TestOpenCaptures() == before + 2; }, 6000));
+        const auto duringWarmup = sink.calls.load();
+        REQUIRE(fixtures::WaitFor([&] {
+            return sink.calls.load() > duringWarmup && BAOL_TestOpenCaptures() == before + 2;
+        }, 1500));
+        REQUIRE(fixtures::WaitFor([&] { return BAOL_TestInputWatchCount(2) > beforeTimeout; }, 7000));
+        REQUIRE(BAOL_TestInputWatchCount(1) == switches);
+        REQUIRE(sink.calls.load() > n + 1);
+        // No further change notification: retry the same default.
+        REQUIRE(fixtures::WaitFor([&] { return BAOL_TestInputWatchCount(1) > switches; }, 7000));
+        REQUIRE(BASS_ChannelIsActive(h) == BASS_ACTIVE_PLAYING);
+        const auto m = sink.calls.load();
+        REQUIRE(fixtures::WaitFor([&] { return sink.calls.load() > m; }));
+        REQUIRE(BAOL_TestOpenCaptures() == before + 1);
+        REQUIRE(BASS_ChannelPause(h));
+        BAOL_TestFailCaptureLaunch();
+        REQUIRE_FALSE(BASS_ChannelPlay(h, FALSE));
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_CREATE);
+        REQUIRE(BASS_ChannelIsActive(h) == BASS_ACTIVE_PAUSED);
+        REQUIRE(BASS_ChannelPlay(h, FALSE));
+        const auto afterRetry = sink.calls.load();
+        REQUIRE(fixtures::WaitFor([&] { return sink.calls.load() > afterRetry; }));
+        REQUIRE(BASS_ChannelStop(h));
+        REQUIRE(BAOL_TestOpenCaptures() == before);
+        BAOL_TestFailCaptureLaunch();
+        REQUIRE_FALSE(BASS_ChannelPlay(h, FALSE));
+        REQUIRE(BASS_ErrorGetCode() == BASS_ERROR_CREATE);
+        CHECK(BAOL_TestOpenCaptures() == before);
+        REQUIRE(BASS_ChannelIsActive(h) == BASS_ACTIVE_STOPPED);
+        REQUIRE(BASS_ChannelPlay(h, FALSE));
+        const auto afterStopRetry = sink.calls.load();
+        REQUIRE(fixtures::WaitFor([&] { return sink.calls.load() > afterStopRetry; }));
+        REQUIRE(BASS_ChannelFree(h));
+        REQUIRE(BAOL_TestOpenCaptures() == before);
+    }
+}
 TEST_CASE("foreign free after a recording callback stops itself", "[record][lifetime]")
 {
     if (!CaptureAvailable()) SKIP("no capture device");

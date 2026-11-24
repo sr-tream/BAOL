@@ -92,14 +92,14 @@ Verified build matrix (Linux host):
 
 | target | status |
 |---|---|
-| Linux x86_64 (GCC, Ninja) | 76/76 pass (static, shared, ASan+UBSan); TSan with the null driver: 75 pass, 1 capture test skipped |
+| Linux x86_64 (GCC, Ninja) | 79 cases; capture integration requires an input device and is skipped with the TSan null driver |
 | Linux x86_64, shared `libBAOL.so` | builds, tests pass, 83 exported `BASS_*` symbols (82 BASS + the BAOL render extension) |
 | Windows x64, clang-cl + MSVC 14.52 + SDK 10.0.26100 (`/opt/msvc`) | `BAOL.lib` (pe-x86-64) |
 | Windows x86_64, llvm-mingw (`/opt/llvm-mingw`) | `libBAOL.a` (pe-x86-64) |
 | Windows i686, MXE (`/mxe`, GCC) | `libBAOL.a` (pe-i386) |
 | macOS arm64 / x86_64, cross with SDK + `ld64.lld` | `libBAOL.a` (mach-o arm64 / x86-64) |
-| Windows 11 ARM64 (real hardware, llvm-mingw) | 75 pass, 1 capture test skipped with the null driver |
-| macOS 27.2 arm64 (real hardware, Apple Silicon) | 75 pass, 1 capture test skipped with the null driver |
+| Windows 11 ARM64 (real hardware, llvm-mingw) | 77 pass, 2 capture cases skipped with the null driver |
+| macOS 27.2 arm64 (real hardware, Apple Silicon) | 77 pass, 2 capture cases skipped with the null driver |
 
 Cross builds do not run tests (there is no target execution environment); only
 the library target is built there (`BAOL_BUILD_TESTS=OFF` in the presets).
@@ -227,6 +227,30 @@ either impossible or where BASS's documentation leaves a choice.
   "no sound" device, for which `BASS_GetDeviceInfo(0)` reports `driver == NULL`.
   `BASS_Init(1..n, …)` selects enumerated OpenAL devices. If the requested
   device cannot be opened, BAOL falls back to the default device.
+* **Follow the default output.** For `BASS_Init(-1, …)` without a forced
+  device name, a low-priority worker polls OpenAL Soft's playback list every
+  two seconds. If the default name changes, it reopens the existing output
+  with `ALC_SOFT_reopen_device`, retaining the context and stream handles.
+  This requires `ALC_ENUMERATE_ALL_EXT` and a backend that exposes the change;
+  an OS route change hidden behind the same name cannot be detected this way.
+  To avoid creating the worker, call
+  `BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT, 0)` **before** `BASS_Init`
+  (`BASS_CONFIG_BAOL_FOLLOW_DEFAULT` remains an output-only alias).
+  Explicit indices, forced device names and offline loopback do not start it.
+  Changing the option later affects the next initialization, not the current one.
+* **Follow the default microphone independently.** `BASS_RecordInit(-1)` starts
+  a low-priority input observer shared by recording streams. Every two seconds
+  it refreshes the backend's default capture name. An active capture worker opens
+  and starts the new mic at the same format and waits for its first sample
+  before releasing the old one. A paused stream checks on resume.
+  `HRECORD`, callback, FX and period are retained;
+  a partial period from the old mic is discarded. If opening or starting the
+  new mic fails, or no samples arrive within two seconds, BAOL keeps the old
+  route and retries on a later poll. This requires distinct backend names and
+  permission to open the new endpoint while the old one is still open.
+  Set `BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT` to `0` **before `BASS_RecordInit`**
+  to avoid creating the input observer. Explicit microphone indices are never
+  followed. Both input and output tracking default to `1`.
 * **Mix rate.** The requested `freq` becomes `ALC_FREQUENCY`. Channels keep their
   own rate and channel count; OpenAL resamples per source. 3D channels must be
   mono (`chans > 1` + `BASS_SAMPLE_3D` → `BASS_ERROR_FORMAT`), like BASS.
@@ -431,7 +455,7 @@ sensible reference output to match. BAOL implements the documented, stable
 
 ## Tests
 
-76 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
+79 Catch2 test cases (capture coverage depends on the host), run through CTest (also with ASan+UBSan
 and against the shared `libBAOL.so`):
 
 ```bash

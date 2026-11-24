@@ -80,8 +80,8 @@ inline bool Fail(int code)
 // ---------------------------------------------------------------------------
 class ConfigStore
 {
-    // Direct slots for the standard numeric IDs, plus two BAOL extensions.
-    std::array<std::atomic<DWORD>, BASS_CONFIG_AM_DISABLE + 3> _values;
+    // Direct slots for standard numeric IDs, followed by the numeric extensions.
+    std::array<std::atomic<DWORD>, BASS_CONFIG_AM_DISABLE + 5> _values;
     mutable std::mutex _stringMutex;
     std::array<std::optional<std::string>, 4> _strings;
 
@@ -101,6 +101,7 @@ inline std::atomic<unsigned> snapshotGrowths{}, ringQueries{}, fifoBytesRelocate
 #endif
 
 ConfigStore& Config();
+void LowerMonitorThreadPriority();
 
 // ---------------------------------------------------------------------------
 // Vectors / listener
@@ -334,12 +335,15 @@ public:
 
     ListenerState& Listener() { return _listener; }
 
-    DWORD _freq = 48000;
+    std::atomic<DWORD> _freq{48000};
 
 private:
     void FeederLoop();
     void StartFeeder();
     void StopFeeder();
+    void StartOutputWatch(std::string initialDefault);
+    void StopOutputWatch();
+    void ReopenDefaultOutput();
     void ReleaseAlObjects();
 
     bool _initialized = false;
@@ -353,6 +357,12 @@ private:
     ListenerState _listener;
 
     std::thread _feeder;
+    std::mutex _watchMutex;
+    std::condition_variable _watchCv;
+    bool _watchStop = false;
+    std::thread _watch;
+    std::atomic<bool> _reopenPending{false}, _reopenRetry{false};
+    DWORD _requestedRate = 0;
     std::atomic<bool> _feederStop{false};
     std::atomic<bool> _devicePaused{false};
     std::atomic<bool> _deviceStopped{false};

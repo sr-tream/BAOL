@@ -163,6 +163,9 @@ typedef DWORD HPLUGIN;  /* plugin handle (unsupported) */
 #define BASS_CONFIG_BAOL_NULL_DEVICE 0x1001 /* const char*: name of the "No Sound" device */
 #define BASS_CONFIG_BAOL_LENGTH_WAIT 0x1002 /* DWORD ms: bounded wait in BASS_ChannelGetLength for URL streams */
 #define BASS_CONFIG_BAOL_LOOPBACK 0x1003    /* DWORD 1: open OpenAL-Soft's loopback device (offline rendering) */
+#define BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT 0x1004 /* DWORD, default 1; sampled by BASS_Init */
+#define BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT  0x1005 /* DWORD, default 1; sampled by BASS_RecordInit */
+#define BASS_CONFIG_BAOL_FOLLOW_DEFAULT BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT /* output-only compatibility name */
 
 /* BASS_SetConfigPtr options */
 #define BASS_CONFIG_NET_AGENT 16

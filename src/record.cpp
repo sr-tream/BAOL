@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <deque>
+#include <system_error>
 
 #include "internal.hpp"
 
@@ -20,12 +21,14 @@ namespace baol::impl
 
 namespace
 {
+class CaptureWatch;
 struct RecordContext
 {
     std::mutex mutex;
     bool initialized = false;
     int deviceIndex = -1;
     std::string deviceName;
+    std::shared_ptr<CaptureWatch> watch;
     ALCdevice* capture = nullptr;
     uint32_t sampleRate = 44100;
 };
@@ -38,7 +41,12 @@ RecordContext& RecordCtx()
 
 #ifdef BAOL_TEST_PROBES
 std::atomic<int> openCaptures{0};
+std::atomic<unsigned> inputWatches{}, inputSwitches{}, failedSwitches{};
+std::optional<std::string> testDefaultInput;
+std::atomic<bool> silenceNextCandidate{false};
+std::atomic<bool> failNextCaptureLaunch{false};
 #endif
+std::mutex captureEnumeration;
 
 void CloseCapture(ALCdevice*& capture)
 {
@@ -57,6 +65,14 @@ struct RecordState
     Channel* channel = nullptr;
     ALCdevice* capture = nullptr;
     std::string deviceName;
+    std::shared_ptr<CaptureWatch> watch;
+    uint64_t seenPoll = 0;
+    ALCdevice* candidate = nullptr;
+    std::string candidateName;
+    std::chrono::steady_clock::time_point candidateDeadline;
+#ifdef BAOL_TEST_PROBES
+    bool candidateSilent = false;
+#endif
     ALenum format = AL_FORMAT_MONO16;
     RECORDPROC* proc = nullptr;
     void* user = nullptr;
@@ -77,6 +93,7 @@ struct RecordState
 
 std::vector<std::string> ListCaptureDevices()
 {
+    std::lock_guard lock(captureEnumeration);
     std::vector<std::string> result;
     if (!alcIsExtensionPresent(nullptr, "ALC_EXT_CAPTURE"))
     {
@@ -96,8 +113,130 @@ std::vector<std::string> ListCaptureDevices()
 
 std::string DefaultCaptureDeviceName()
 {
+    std::lock_guard lock(captureEnumeration);
+#ifdef BAOL_TEST_PROBES
+    if (testDefaultInput) return *testDefaultInput;
+#endif
+    // DEFAULT alone can be cached. Refresh the capture list before reading
+    // the default, and copy the borrowed name before another enumeration.
+    if (!alcGetString(nullptr, ALC_CAPTURE_DEVICE_SPECIFIER)) return {};
     const ALCchar* name = alcGetString(nullptr, ALC_CAPTURE_DEFAULT_DEVICE_SPECIFIER);
     return name != nullptr ? std::string(name) : std::string();
+}
+
+// One observer per default recording session, shared by its HRECORDs.
+// It never touches a channel, a capture device or a client's callback.
+class CaptureWatch
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    std::string current;
+    std::atomic<uint64_t> poll{1};
+    std::thread thread;
+
+public:
+    explicit CaptureWatch(std::string name) : current(std::move(name)), thread([this] {
+        LowerMonitorThreadPriority();
+        std::unique_lock lock(mutex);
+        while (!cv.wait_for(lock, std::chrono::seconds(2), [this] { return stop; }))
+        {
+            lock.unlock();
+            try
+            {
+                auto observed = DefaultCaptureDeviceName();
+                lock.lock();
+                current = std::move(observed);
+                ++poll; // retry failed opens on a later poll, even for the same name
+            }
+            catch (const std::bad_alloc&) { lock.lock(); }
+        }
+    })
+    {
+#ifdef BAOL_TEST_PROBES
+        ++inputWatches;
+#endif
+    }
+    ~CaptureWatch()
+    {
+        { std::lock_guard lock(mutex); stop = true; }
+        cv.notify_one();
+        thread.join();
+    }
+    bool Read(uint64_t& seen, std::string& result)
+    {
+        if (seen == poll.load()) return false;
+        std::lock_guard lock(mutex);
+        result = current;
+        seen = poll.load();
+        return true;
+    }
+};
+
+ALCdevice* OpenCaptureDevice(const std::string&, uint32_t, uint32_t, ALenum);
+
+void DropCandidate(RecordState& state)
+{
+    if (state.candidate) alcCaptureStop(state.candidate);
+    CloseCapture(state.candidate);
+}
+
+// Some backends start asynchronously. Keep reading the old device while the
+// new one warms up; do not commit based solely on alcCaptureStart succeeding.
+bool FollowInput(RecordState& state)
+{
+    if (!state.watch) return false;
+    std::string target;
+    if (state.watch->Read(state.seenPoll, target) &&
+        (!state.candidate || target != state.candidateName))
+    {
+        DropCandidate(state);
+        if (!target.empty() && target != state.deviceName)
+        {
+            state.candidateName = std::move(target);
+            state.candidate = OpenCaptureDevice(state.candidateName, state.freq, state.chans, state.format);
+            if (state.candidate)
+            {
+                alcCaptureStart(state.candidate);
+                if (alcGetError(state.candidate) != ALC_NO_ERROR) DropCandidate(state);
+                state.candidateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+#ifdef BAOL_TEST_PROBES
+                state.candidateSilent = silenceNextCandidate.exchange(false);
+#endif
+            }
+#ifdef BAOL_TEST_PROBES
+            if (!state.candidate) ++failedSwitches;
+#endif
+        }
+    }
+    if (!state.candidate) return false;
+    ALCint ready = 0;
+    alcGetIntegerv(state.candidate, ALC_CAPTURE_SAMPLES, 1, &ready);
+#ifdef BAOL_TEST_PROBES
+    if (state.candidateSilent) ready = 0;
+#endif
+    int16_t first[2]; // RecordStart accepts mono or stereo S16
+    if (ready > 0) alcCaptureSamples(state.candidate, first, 1);
+    if (alcGetError(state.candidate) != ALC_NO_ERROR ||
+        (ready <= 0 && std::chrono::steady_clock::now() >= state.candidateDeadline))
+    {
+        DropCandidate(state);
+#ifdef BAOL_TEST_PROBES
+        ++failedSwitches;
+#endif
+        return false;
+    }
+    if (ready <= 0) return false;
+    if (state.capture) alcCaptureStop(state.capture);
+    CloseCapture(state.capture);
+    state.capture = state.candidate;
+    state.candidate = nullptr;
+    state.deviceName = std::move(state.candidateName);
+    state.pending.assign(first, first + state.chans);
+#ifdef BAOL_TEST_PROBES
+    ++inputSwitches;
+#endif
+    return true;
 }
 
 // Delivers one period of captured audio, after the channel's FX chain and
@@ -157,6 +296,8 @@ void CaptureLoop(std::shared_ptr<RecordState> stateRef)
 
     while (!state->stop.load())
     {
+        try { FollowInput(*state); }
+        catch (const std::bad_alloc&) { /* keep capturing from the old route */ }
         ALCint available = 0;
         alcGetIntegerv(state->capture, ALC_CAPTURE_SAMPLES, 1, &available);
         if (available <= 0)
@@ -201,6 +342,7 @@ void CaptureLoop(std::shared_ptr<RecordState> stateRef)
             break;
         }
     }
+    DropCandidate(*state);
     if (state->capture != nullptr)
     {
         alcCaptureStop(state->capture);
@@ -229,6 +371,7 @@ void StopRecording(RecordState* state, bool closeDevice)
         }
         state->thread.join();
     }
+    DropCandidate(*state);
     if (closeDevice && state->capture != nullptr)
     {
         CloseCapture(state->capture);
@@ -266,10 +409,14 @@ bool RecordChannelPlay(Channel* channel)
         return true;
     }
     if (state->thread.joinable()) state->thread.join();
-    if (state->capture == nullptr)
+    const bool openedForPlay = state->capture == nullptr;
+    if (openedForPlay)
     {
         // A previous BASS_ChannelStop closed the capture device so that the
         // microphone is not held while the channel is idle.
+        std::string latest;
+        if (state->watch && state->watch->Read(state->seenPoll, latest) && !latest.empty())
+            state->deviceName = std::move(latest);
         state->capture = OpenCaptureDevice(state->deviceName, state->freq, state->chans, state->format);
         if (state->capture == nullptr)
         {
@@ -278,13 +425,45 @@ bool RecordChannelPlay(Channel* channel)
     }
     state->stop = false;
     state->closeDeviceOnExit = false;
+    alcGetError(state->capture);
     alcCaptureStart(state->capture);
-    state->running = true;
+    if (alcGetError(state->capture) != ALC_NO_ERROR)
+    {
+        // A paused device may have disappeared. If another default is
+        // available, let the worker verify its first sample before committing.
+        state->seenPoll = 0;
+        if (!FollowInput(*state) && !state->candidate)
+        {
+            state->stop = true;
+            if (openedForPlay) CloseCapture(state->capture);
+            return Fail(BASS_ERROR_DRIVER);
+        }
+    }
+    int launchError = BASS_OK;
     {
         // DeliverBlock takes this mutex before invoking the first RECORDPROC.
         std::lock_guard<decltype(channel->mutex)> lock(channel->mutex);
-        state->thread = std::thread([stateRef, owner = channel->shared_from_this()] { CaptureLoop(stateRef); });
-        channel->state = BASS_ACTIVE_PLAYING;
+        state->running = true;
+        try
+        {
+#ifdef BAOL_TEST_PROBES
+            if (failNextCaptureLaunch.exchange(false))
+                throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+#endif
+            state->thread = std::thread([stateRef, owner = channel->shared_from_this()] { CaptureLoop(stateRef); });
+            channel->state = BASS_ACTIVE_PLAYING;
+        }
+        catch (const std::system_error&) { launchError = BASS_ERROR_CREATE; }
+        catch (const std::bad_alloc&) { launchError = BASS_ERROR_MEM; }
+        if (launchError != BASS_OK)
+        {
+            state->stop = true;
+            DropCandidate(*state);
+            alcCaptureStop(state->capture);
+            if (openedForPlay) CloseCapture(state->capture);
+            state->running = false;
+            return Fail(launchError);
+        }
     }
     return true;
 }
@@ -352,6 +531,7 @@ void RecordStop(Channel* channel)
         // sees null; only the thread object needs detaching.
         state->stop = true;
         state->selfDestruct = true;
+        DropCandidate(*state);
         if (state->capture) alcCaptureStop(state->capture);
         CloseCapture(state->capture);
         state->thread.detach();
@@ -378,9 +558,9 @@ bool RecordInit(int device)
         return Fail(BASS_ERROR_DRIVER);
     }
 
-    const auto devices = ListCaptureDevices();
     if (device >= 0)
     {
+        const auto devices = ListCaptureDevices();
         const size_t index = static_cast<size_t>(device);
         if (index >= devices.size())
         {
@@ -391,6 +571,11 @@ bool RecordInit(int device)
     else
     {
         context.deviceName = DefaultCaptureDeviceName();
+        if (device == -1 && Config().Get(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT))
+        {
+            try { context.watch = std::make_shared<CaptureWatch>(context.deviceName); }
+            catch (const std::system_error&) { /* optional worker */ }
+        }
     }
     context.deviceIndex = device;
     context.initialized = true;
@@ -401,10 +586,12 @@ void RecordFree()
 {
     auto& context = RecordCtx();
     std::vector<ChannelPtr> channels;
+    std::shared_ptr<CaptureWatch> watch;
     {
         std::lock_guard lock(context.mutex);
         channels = Registry::Instance().Snapshot();
         context.initialized = false;
+        watch = std::move(context.watch);
         context.deviceName.clear();
         context.deviceIndex = -1;
     }
@@ -442,6 +629,7 @@ bool RecordGetDeviceInfo(DWORD device, BASS_DEVICEINFO* info, std::string* nameS
         info->flags |= BASS_DEVICE_DEFAULT;
     }
     auto& context = RecordCtx();
+    std::lock_guard lock(context.mutex);
     if (context.initialized && context.deviceIndex == static_cast<int>(device))
     {
         info->flags |= BASS_DEVICE_INIT;
@@ -477,6 +665,8 @@ bool RecordStart(Channel* channel, DWORD freq, DWORD chans, DWORD flags, RECORDP
 
     auto& context = RecordCtx();
     std::string deviceName;
+    std::shared_ptr<CaptureWatch> watch;
+    uint64_t seen = 0;
     {
         std::lock_guard lock(context.mutex);
         if (!context.initialized)
@@ -484,7 +674,9 @@ bool RecordStart(Channel* channel, DWORD freq, DWORD chans, DWORD flags, RECORDP
             return Fail(BASS_ERROR_INIT);
         }
         deviceName = context.deviceName;
+        watch = context.watch;
     }
+    if (watch) watch->Read(seen, deviceName);
 
     const ALenum format = chans == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
     ALCdevice* capture = OpenCaptureDevice(deviceName, freq, chans, format);
@@ -498,6 +690,8 @@ bool RecordStart(Channel* channel, DWORD freq, DWORD chans, DWORD flags, RECORDP
     state->channel = channel;
     state->capture = capture;
     state->deviceName = deviceName;
+    state->watch = std::move(watch);
+    state->seenPoll = seen;
     state->format = format;
     state->proc = proc;
     state->user = user;
@@ -525,6 +719,19 @@ extern "C"
     using namespace baol::impl;
 #ifdef BAOL_TEST_PROBES
     int BASSDEF(BAOL_TestOpenCaptures)() { return openCaptures.load(); }
+    void BASSDEF(BAOL_TestSilentInputOnce)() { silenceNextCandidate = true; }
+    void BASSDEF(BAOL_TestFailCaptureLaunch)() { failNextCaptureLaunch = true; }
+    void BASSDEF(BAOL_TestDefaultInput)(const char* observed)
+    {
+        std::lock_guard lock(captureEnumeration);
+        if (observed) testDefaultInput = observed;
+        else testDefaultInput.reset();
+    }
+    DWORD BASSDEF(BAOL_TestInputWatchCount)(DWORD which)
+    {
+        return which == 0 ? inputWatches.load() :
+               which == 1 ? inputSwitches.load() : failedSwitches.load();
+    }
 #endif
 
     BOOL BASSDEF(BASS_RecordGetDeviceInfo)(DWORD device, BASS_DEVICEINFO* info)

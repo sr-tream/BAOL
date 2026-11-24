@@ -4,8 +4,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <system_error>
 
 #include "internal.hpp"
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #ifndef ALC_ALL_DEVICES_SPECIFIER
 #define ALC_ALL_DEVICES_SPECIFIER 0x1013
@@ -26,6 +32,22 @@ namespace
 // as long as a client keeps the pointer, so strings are interned for good.
 std::mutex g_deviceStringsMutex;
 std::deque<std::string> g_deviceStrings;
+// OpenAL returns borrowed playback enumeration storage, invalidated by the
+// next enumeration. Serialize the call AND the copy with other BAOL readers.
+std::mutex g_enumerationMutex;
+#ifdef BAOL_TEST_PROBES
+std::optional<std::string> g_testDefault;
+std::atomic<unsigned> g_watchStarts{}, g_watchReopens{};
+std::atomic<bool> g_testDisconnectOnce{false};
+#endif
+
+// Keep building against system headers predating ALC_SOFT_reopen_device.
+using ReopenOutput = ALCboolean (ALC_APIENTRY *)(ALCdevice*, const ALCchar*, const ALCint*);
+ReopenOutput ReopenProc(ALCdevice* device)
+{
+    if (!alcIsExtensionPresent(device, "ALC_SOFT_reopen_device")) return nullptr;
+    return reinterpret_cast<ReopenOutput>(alcGetProcAddress(device, "alcReopenDeviceSOFT"));
+}
 
 const char* InternString(const std::string& value)
 {
@@ -57,6 +79,7 @@ const ALCchar* EnumerateDevices()
 
 std::vector<std::string> ListAlcDevices()
 {
+    std::lock_guard lock(g_enumerationMutex);
     std::vector<std::string> result;
     const ALCchar* devices = EnumerateDevices();
     if (devices == nullptr)
@@ -72,6 +95,17 @@ std::vector<std::string> ListAlcDevices()
 
 std::string DefaultAlcDeviceName()
 {
+    std::lock_guard lock(g_enumerationMutex);
+    // In OpenAL Soft DEFAULT_DEVICE_SPECIFIER is a constant library alias.
+    // Querying ALL_DEVICES refreshes the list, with the default output first.
+    if (alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT"))
+    {
+#ifdef BAOL_TEST_PROBES
+        if (g_testDefault) return *g_testDefault;
+#endif
+        const ALCchar* first = alcGetString(nullptr, ALC_ALL_DEVICES_SPECIFIER);
+        return first ? first : "";
+    }
     const ALCchar* name = alcGetString(nullptr, ALC_DEFAULT_DEVICE_SPECIFIER);
     return name != nullptr ? std::string(name) : std::string();
 }
@@ -138,6 +172,12 @@ bool DeviceImpl::Init(int device, DWORD freq, DWORD flags, const void* dsguid)
         _loopback = _device != nullptr;
     }
 
+    const bool watchDefault = device == -1 && wanted.empty() && !_loopback &&
+        Config().Get(BASS_CONFIG_BAOL_FOLLOW_DEFAULT) != 0 &&
+        alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT");
+    // Sample before opening: a change during initialization is picked up on
+    // the first poll rather than mistakenly becoming the new baseline.
+    auto initialDefault = watchDefault ? DefaultAlcDeviceName() : std::string{};
     if (_device == nullptr)
     {
         _device = alcOpenDevice(wanted.empty() ? nullptr : wanted.c_str());
@@ -202,7 +242,11 @@ bool DeviceImpl::Init(int device, DWORD freq, DWORD flags, const void* dsguid)
 
     if (!_loopback)
     {
+        _requestedRate = freq;
+        _reopenPending = false;
+        _reopenRetry = false;
         StartFeeder();
+        if (watchDefault) StartOutputWatch(std::move(initialDefault));
     }
     return true;
 }
@@ -245,6 +289,7 @@ void DeviceImpl::Free()
     }
 
     _feederStop = true;
+    StopOutputWatch();
 
     // Close every channel before dropping the context.
     auto channels = Registry::Instance().Snapshot();
@@ -416,6 +461,93 @@ void DeviceImpl::StopFeeder()
     }
 }
 
+void LowerMonitorThreadPriority()
+{
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, 0, std::max(10, getpriority(PRIO_PROCESS, 0)));
+#endif
+}
+
+void DeviceImpl::StartOutputWatch(std::string initialDefault)
+{
+    if (!ReopenProc(_device)) return;
+
+    _watchStop = false;
+    try
+    {
+        _watch = std::thread([this, last = std::move(initialDefault)]() mutable {
+            LowerMonitorThreadPriority();
+            std::unique_lock lock(_watchMutex);
+            while (!_watchCv.wait_for(lock, std::chrono::seconds(2), [this] { return _watchStop; }))
+            {
+                lock.unlock();
+                try
+                {
+                    auto current = DefaultAlcDeviceName();
+                    if (!current.empty())
+                    {
+                        const bool retry = _reopenRetry.exchange(false);
+                        if (retry || current != last) _reopenPending = true;
+                        last = std::move(current);
+                    }
+                }
+                catch (const std::bad_alloc&) { /* Retry on the next poll. */ }
+                lock.lock();
+            }
+        });
+#ifdef BAOL_TEST_PROBES
+        ++g_watchStarts;
+#endif
+    }
+    catch (const std::system_error&) { /* Optional worker: playback remains usable. */ }
+}
+
+void DeviceImpl::ReopenDefaultOutput()
+{
+    // Run on the feeder, not the low-priority polling thread: a backend may
+    // start a mixer thread here that inherits the caller's scheduling priority.
+    std::lock_guard al(_alMutex);
+    auto reopen = ReopenProc(_device);
+    const ALCint attrs[] = {ALC_FREQUENCY, static_cast<ALCint>(_requestedRate), 0};
+    bool ok = reopen && reopen(_device, nullptr, _requestedRate ? attrs : nullptr);
+    if (ok && alcIsExtensionPresent(_device, "ALC_EXT_disconnect"))
+    {
+        constexpr ALCenum connectedProperty = 0x313; // ALC_CONNECTED
+        ALCint connected = 0;
+        alcGetIntegerv(_device, connectedProperty, 1, &connected);
+        ok = connected != 0;
+    }
+#ifdef BAOL_TEST_PROBES
+    if (g_testDisconnectOnce.exchange(false)) ok = false;
+#endif
+    if (!ok)
+    {
+        _reopenRetry = true; // rate-limit retries to the next poll
+        return;
+    }
+    ALCint rate = 0;
+    alcGetIntegerv(_device, ALC_FREQUENCY, 1, &rate);
+    if (rate > 0) _freq = static_cast<DWORD>(rate);
+#ifdef BAOL_TEST_PROBES
+    ++g_watchReopens;
+#endif
+}
+
+void DeviceImpl::StopOutputWatch()
+{
+    if (!_watch.joinable()) return;
+    {
+        std::lock_guard lock(_watchMutex);
+        _watchStop = true;
+    }
+    _watchCv.notify_one();
+    _watch.join();
+}
+
 void DeviceImpl::FeederLoop()
 {
     std::vector<ChannelPtr> channels;
@@ -427,6 +559,8 @@ void DeviceImpl::FeederLoop()
             break;
         }
 
+        if (_reopenPending.load(std::memory_order_relaxed) && _reopenPending.exchange(false))
+            ReopenDefaultOutput();
         if (_gainDirty.exchange(false))
         {
             Registry::Instance().SnapshotInto(channels);
@@ -504,6 +638,24 @@ BASS_3DVECTOR ToBass(const Vec3& v)
 
 extern "C"
 {
+#ifdef BAOL_TEST_PROBES
+    void BASSDEF(BAOL_TestDefaultOutput)(const char* observed)
+    {
+        std::lock_guard lock(g_enumerationMutex);
+        if (observed) g_testDefault = observed;
+        else g_testDefault.reset();
+    }
+    DWORD BASSDEF(BAOL_TestOutputWatchCount)(BOOL reopens)
+    {
+        return reopens ? g_watchReopens.load() : g_watchStarts.load();
+    }
+    void BASSDEF(BAOL_TestDisconnectOnce)() { g_testDisconnectOnce = true; }
+    BOOL BASSDEF(BAOL_TestCanWatchOutput)()
+    {
+        return alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT") &&
+               ReopenProc(DeviceImpl::Instance().AlDevice());
+    }
+#endif
 
     DWORD BASSDEF(BASS_GetVersion)(void)
     {
@@ -556,7 +708,9 @@ extern "C"
         }
 
         const auto alcDevices = ListAlcDevices();
-        const std::string defaultDevice = DefaultAlcDeviceName();
+        const std::string defaultDevice = !alcDevices.empty() &&
+            alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT") ? alcDevices.front() :
+            DefaultAlcDeviceName();
 
         if (device == 0)
         {

@@ -36,6 +36,8 @@ ConfigStore::ConfigStore()
     _values[BASS_CONFIG_3DALGORITHM] = BASS_3DALG_DEFAULT;
     _values[BASS_CONFIG_FLOAT] = 0;
     Set(BASS_CONFIG_BAOL_LENGTH_WAIT, kDefaultLengthWaitMs);
+    Set(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 1);
+    Set(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 1);
     _values[BASS_CONFIG_REC_BUFFER] = kDefaultBufferMs;
 }
 
@@ -71,6 +73,8 @@ int NumericSlot(DWORD option)
             return static_cast<int>(option);
         case BASS_CONFIG_BAOL_LENGTH_WAIT: return BASS_CONFIG_AM_DISABLE + 1;
         case BASS_CONFIG_BAOL_LOOPBACK: return BASS_CONFIG_AM_DISABLE + 2;
+        case BASS_CONFIG_BAOL_FOLLOW_DEFAULT: return BASS_CONFIG_AM_DISABLE + 3;
+        case BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT: return BASS_CONFIG_AM_DISABLE + 4;
         default: return -1;
     }
 }

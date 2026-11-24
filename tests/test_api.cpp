@@ -54,7 +54,7 @@ TEST_CASE("configuration options round-trip", "[api]")
 
 TEST_CASE("config options enforce key type and access", "[api][config]")
 {
-    for (DWORD option : {2u, 0x1004u, 0xabcdeu, 0xffffffffu})
+    for (DWORD option : {2u, 0x1006u, 0xabcdeu, 0xffffffffu})
     {
         CHECK_FALSE(BASS_SetConfig(option, 73));
         CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);
@@ -94,6 +94,74 @@ TEST_CASE("config options enforce key type and access", "[api][config]")
     CHECK(BASS_GetConfigPtr(BASS_CONFIG_BAOL_DEVICE) != nullptr);
     CHECK(BASS_SetConfigPtr(BASS_CONFIG_BAOL_DEVICE, nullptr));
     CHECK(BASS_GetConfigPtr(BASS_CONFIG_BAOL_DEVICE) == nullptr);
+}
+
+TEST_CASE("following the default output is enabled unless explicitly disabled", "[api][output-watch]")
+{
+    CHECK(BASS_GetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT) == 1);
+    CHECK(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 0));
+    CHECK(BASS_GetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT) == 1);
+    CHECK(BASS_GetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT) == 0);
+    REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 1));
+    CHECK(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 0));
+    CHECK(BASS_GetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_OUTPUT) == 1);
+    REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT, 1));
+}
+
+extern "C" void BASSDEF(BAOL_TestDefaultOutput)(const char*);
+extern "C" DWORD BASSDEF(BAOL_TestOutputWatchCount)(BOOL);
+extern "C" void BASSDEF(BAOL_TestDisconnectOnce)();
+extern "C" BOOL BASSDEF(BAOL_TestCanWatchOutput)();
+
+TEST_CASE("default output monitor reopens in place only for unpinned output", "[api][output-watch]")
+{
+    struct Cleanup {
+        ~Cleanup() {
+            BAOL_TestDefaultOutput(nullptr);
+            BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 1);
+            BASS_SetConfig(BASS_CONFIG_BAOL_LOOPBACK, 0);
+            BASS_SetConfigPtr(BASS_CONFIG_BAOL_DEVICE, nullptr);
+        }
+    } cleanup;
+    const auto starts = BAOL_TestOutputWatchCount(FALSE);
+    SECTION("changed default preserves a playing stream")
+    {
+        BAOL_TestDefaultOutput("output A");
+        bass_test::Device device(-1);
+        const auto reopens = BAOL_TestOutputWatchCount(TRUE);
+        auto silence = +[](HSTREAM, void* buf, DWORD n, void*) -> DWORD {
+            std::memset(buf, 0, n);
+            return n;
+        };
+        const auto h = BASS_StreamCreate(44100, 1, 0, silence, nullptr);
+        REQUIRE(h);
+        REQUIRE(BASS_ChannelPlay(h, FALSE));
+        if (!BAOL_TestCanWatchOutput())
+        {
+            REQUIRE(BAOL_TestOutputWatchCount(FALSE) == starts);
+            REQUIRE(BASS_StreamFree(h));
+            return;
+        }
+        REQUIRE(BAOL_TestOutputWatchCount(FALSE) == starts + 1);
+        BAOL_TestDisconnectOnce(); // first backend reset reports a disconnect
+        BAOL_TestDefaultOutput("output B"); // synthetic change, real OpenAL reopen
+        REQUIRE(fixtures::WaitFor([&] { return BAOL_TestOutputWatchCount(TRUE) == reopens + 1; }, 9000));
+        REQUIRE(BASS_ChannelIsActive(h) == BASS_ACTIVE_PLAYING);
+        const auto pos = BASS_ChannelGetPosition(h, BASS_POS_BYTE);
+        REQUIRE(fixtures::WaitFor([&] { return BASS_ChannelGetPosition(h, BASS_POS_BYTE) > pos; }));
+        REQUIRE(BASS_StreamFree(h));
+    }
+    SECTION("no worker")
+    {
+        int index = -1;
+        SECTION("opt out") { REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_FOLLOW_DEFAULT, 0)); }
+        SECTION("no output") { index = 0; }
+        SECTION("explicit device") { index = 1; }
+        SECTION("forced name") { REQUIRE(BASS_SetConfigPtr(BASS_CONFIG_BAOL_DEVICE, "No Output")); }
+        SECTION("loopback") { REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_LOOPBACK, 1)); }
+        bass_test::Device device(index);
+        REQUIRE(BAOL_TestOutputWatchCount(FALSE) == starts);
+    }
 }
 
 TEST_CASE("device enumeration exposes the no-sound device at index 0", "[api][device]")
