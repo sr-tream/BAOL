@@ -248,12 +248,18 @@ void Channel::DestroyAlObjects()
 void Channel::ConfigureLatency()
 {
     const uint32_t rate = std::max(freq, 1000u);
-    size_t chunk = noBuffer ? std::max<size_t>(64, rate / 200)      // ~5 ms
-                            : std::max<size_t>(256, rate / 50);     // ~20 ms
+    // The mixer consumes a whole device period before the feeder can refill.
+    // Two 5 ms buffers for a low-latency push stream starve a 20 ms mixer
+    // period even when the FIFO is full, inserting periodic holes into voice.
+    // Keep two full chunks behind the partially consumed head: a 1024-frame
+    // mix at 48 kHz can span more than one 20 ms chunk.
+    const bool lowLatencyPush = noBuffer && push;
+    const size_t normalChunk = std::max<size_t>(256, rate / 50); // ~20 ms
+    const size_t chunk = noBuffer && !lowLatencyPush ? std::max<size_t>(64, rate / 200) : normalChunk;
     double scale = std::clamp(static_cast<double>(bufferScale), 0.1, 4.0);
-    size_t buffers = noBuffer ? 2 : 4;
+    size_t buffers = lowLatencyPush ? 3 : (noBuffer ? 2 : 4);
     buffers = static_cast<size_t>(std::lround(static_cast<double>(buffers) * scale));
-    buffers = std::clamp<size_t>(buffers, 2, kMaxAlBuffers);
+    buffers = std::clamp<size_t>(buffers, lowLatencyPush ? 3 : 2, kMaxAlBuffers);
 
     const size_t ringFrames = chunk * (buffers + 2);
     if (chunkFrames.load() == chunk && targetBuffers == buffers && ringCapacity == ringFrames &&
@@ -280,7 +286,7 @@ void Channel::ConfigureLatency()
     // the channel lock, so it has to be sized for the largest possible chunk.
     if (pumpFloat.empty())
     {
-        pumpFloat.assign(static_cast<size_t>(std::max(rate / 50, 1u)) * chans, 0.0f);
+        pumpFloat.assign(normalChunk * chans, 0.0f);
     }
 }
 

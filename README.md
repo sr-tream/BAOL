@@ -377,8 +377,10 @@ either impossible or where BASS's documentation leaves a choice.
   URL and async file playback use an additional pump per channel. URL streams
   without header duration also use a metadata worker until completion.
   Public API calls are safe from any thread. Each channel buffers about
-  4×20 ms of audio (2×5 ms with `BASS_ATTRIB_NOBUFFER=1`), so latency is
-  ~20–90 ms rather than BASS's configurable ~500 ms.
+  4×20 ms of audio by default. With `BASS_ATTRIB_NOBUFFER=1` the default
+  queue holds 2×5 ms for decoder streams and 3×20 ms for push streams.
+  Push streams need enough queued PCM to survive an entire hardware mix
+  period before the feeder can run again.
   Inside a channel operation (including sync callbacks), `BASS_Free` and
   freeing an unrelated channel return `BASS_ERROR_BUSY`; schedule those calls
   after the callback returns. Freeing the current channel remains supported.

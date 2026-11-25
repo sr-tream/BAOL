@@ -1,8 +1,11 @@
 // Push ("STREAMPROC_PUSH") streams: the low-latency path used for voice chat and
 // other streamed PCM, including BASS_StreamPutData / BASS_DATA_AVAILABLE
 // buffer accounting.
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -152,6 +155,83 @@ TEST_CASE("push stream honours BASS_ATTRIB_NOBUFFER and pause/resume", "[push]")
     REQUIRE(BASS_ChannelStop(stream) == TRUE);
     REQUIRE(BASS_ChannelIsActive(stream) == BASS_ACTIVE_STOPPED);
     REQUIRE(BASS_StreamFree(stream) == TRUE);
+}
+
+TEST_CASE("low latency push playback keeps PCM continuous at the mixer cadence", "[push][voice]")
+{
+    constexpr size_t packetFrames = kRate / 10;
+    auto pcm = MakeSine(packetFrames * 10, 997);
+    // Optional private voice fixture: 48 kHz mono signed 16-bit PCM.
+    if (const auto* path = std::getenv("BAOL_TEST_VOICE_PCM"))
+    {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        REQUIRE(file);
+        const auto bytes = static_cast<std::streamoff>(file.tellg());
+        REQUIRE(bytes >= static_cast<std::streamoff>(packetFrames * sizeof(int16_t)));
+        REQUIRE(bytes % sizeof(int16_t) == 0);
+        pcm.resize(static_cast<size_t>(bytes) / sizeof(int16_t));
+        file.seekg(0);
+        REQUIRE(file.read(reinterpret_cast<char*>(pcm.data()), bytes));
+    }
+
+    struct LoopbackGuard
+    {
+        ~LoopbackGuard()
+        {
+            BASS_Free();
+            BASS_SetConfig(BASS_CONFIG_BAOL_LOOPBACK, 0);
+        }
+    } guard;
+    REQUIRE(BASS_SetConfig(BASS_CONFIG_BAOL_LOOPBACK, 1));
+    REQUIRE(BASS_Init(0, kRate, 0, nullptr, nullptr));
+
+    for (const DWORD quantum : {960, 1024})
+    {
+        CAPTURE(quantum);
+        const auto render = [&](bool lowLatency) {
+            const auto stream = BASS_StreamCreate(kRate, kChans, 0, STREAMPROC_PUSH, nullptr);
+            REQUIRE(stream);
+            REQUIRE(BASS_ChannelSetAttribute(stream, BASS_ATTRIB_NOBUFFER, lowLatency ? 1.0f : 0.0f));
+            REQUIRE(BASS_ChannelPlay(stream, FALSE));
+
+            const size_t renderFrames = ((pcm.size() + quantum - 1) / quantum + 1) * quantum;
+            std::vector<int16_t> mix(renderFrames * 2);
+            size_t fed = 0;
+            for (size_t played = 0; played < renderFrames; played += quantum)
+            {
+                // Deliver ~100 ms of PCM at a time, before the mixer needs it.
+                while (fed < pcm.size() && fed <= played + quantum)
+                {
+                    const auto count = std::min(packetFrames, pcm.size() - fed);
+                    REQUIRE(BASS_StreamPutData(stream, pcm.data() + fed, count * sizeof(int16_t)) !=
+                            static_cast<DWORD>(-1));
+                    fed += count;
+                }
+                REQUIRE(BASS_BAOL_RenderMix(mix.data() + played * 2, quantum) == quantum * 2 * sizeof(int16_t));
+            }
+            REQUIRE(BASS_ChannelGetPosition(stream, BASS_POS_BYTE) == pcm.size() * sizeof(int16_t));
+            REQUIRE(BASS_StreamFree(stream));
+            return mix;
+        };
+
+        const auto reference = render(false);
+        const auto lowLatency = render(true);
+        int peak = 0;
+        int maxError = 0;
+        size_t firstMismatch = reference.size();
+        for (size_t i = 0; i < reference.size(); ++i)
+        {
+            peak = std::max(peak, std::abs(static_cast<int>(reference[i])));
+            const auto error = std::abs(static_cast<int>(reference[i]) - lowLatency[i]);
+            maxError = std::max(maxError, error);
+            if (error > 4)
+                firstMismatch = std::min(firstMismatch, i);
+        }
+        CAPTURE(firstMismatch);
+        REQUIRE(peak > 100);
+        // Allow only the loopback mixer's integer dithering.
+        CHECK(maxError <= 4);
+    }
 }
 
 TEST_CASE("a repeated Play keeps buffered audio and the position", "[push]")
