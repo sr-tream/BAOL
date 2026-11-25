@@ -38,3 +38,14 @@ if(NOT CMAKE_CROSSCOMPILING)
         TIMEOUT 120
         ENVIRONMENT "ALSOFT_LOGLEVEL=2")
 endif()
+
+if(UNIX AND NOT CMAKE_CROSSCOMPILING AND BAOL_BUILD_SHARED)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    find_program(BAOL_TEST_OPENSSL openssl)
+    if(Python3_Interpreter_FOUND AND BAOL_TEST_OPENSSL)
+        add_test(NAME baol_network_faults
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_network_faults.py"
+                "$<TARGET_FILE:BAOL>" --openssl "${BAOL_TEST_OPENSSL}")
+        set_tests_properties(baol_network_faults PROPERTIES TIMEOUT 60)
+    endif()
+endif()

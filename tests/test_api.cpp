@@ -57,7 +57,7 @@ TEST_CASE("configuration options round-trip", "[api]")
 
 TEST_CASE("config options enforce key type and access", "[api][config]")
 {
-    for (DWORD option : {2u, 0x1006u, 0xabcdeu, 0xffffffffu})
+    for (DWORD option : {2u, 0x1007u, 0xabcdeu, 0xffffffffu})
     {
         CHECK_FALSE(BASS_SetConfig(option, 73));
         CHECK(BASS_ErrorGetCode() == BASS_ERROR_ILLPARAM);

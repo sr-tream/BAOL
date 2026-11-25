@@ -80,7 +80,7 @@ inline bool Fail(int code)
 class ConfigStore
 {
     // Direct slots for standard numeric IDs, followed by the numeric extensions.
-    std::array<std::atomic<DWORD>, BASS_CONFIG_AM_DISABLE + 5> _values;
+    std::array<std::atomic<DWORD>, BASS_CONFIG_AM_DISABLE + 6> _values;
     mutable std::mutex _stringMutex;
     std::array<std::optional<std::string>, 4> _strings;
 

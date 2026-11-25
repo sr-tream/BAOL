@@ -74,6 +74,7 @@ int NumericSlot(DWORD option)
         case BASS_CONFIG_BAOL_LOOPBACK: return BASS_CONFIG_AM_DISABLE + 2;
         case BASS_CONFIG_BAOL_FOLLOW_DEFAULT: return BASS_CONFIG_AM_DISABLE + 3;
         case BASS_CONFIG_BAOL_FOLLOW_DEFAULT_INPUT: return BASS_CONFIG_AM_DISABLE + 4;
+        case BASS_CONFIG_BAOL_TLS_ALLOW_UNTRUSTED: return BASS_CONFIG_AM_DISABLE + 5;
         default: return -1;
     }
 }

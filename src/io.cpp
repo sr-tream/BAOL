@@ -1,5 +1,6 @@
 // BAOL (BASS Audio Open Library) - byte sources: files, memory, BASS_FILEPROCS and HTTP(S) streams.
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 
@@ -253,6 +254,7 @@ public:
           _user(user),
           _connectTimeoutMs(connectTimeoutMs),
           _readTimeoutMs(readTimeoutMs),
+          _allowUntrusted(Config().Get(BASS_CONFIG_BAOL_TLS_ALLOW_UNTRUSTED) != 0),
           _cancel(std::make_shared<std::atomic_bool>(false))
     {}
 
@@ -287,7 +289,7 @@ public:
         if (!ready || (_data.empty() && _finished))
         {
             const int error = _error != BASS_OK ? _error
-                                                 : (!ready ? BASS_ERROR_TIMEOUT : BASS_ERROR_NONET);
+                                                 : (!ready ? BASS_ERROR_TIMEOUT : BASS_ERROR_FILEOPEN);
             lock.unlock();
             Abort();
             return Fail(error);
@@ -314,26 +316,26 @@ public:
                 _cursor += static_cast<int64_t>(want);
                 return want;
             }
-            if (_aborted || _finished)
+            if (_aborted || _finished || OnWorker())
             {
                 return 0;
             }
 
-            const auto timeout =
-                std::chrono::milliseconds(_readTimeoutMs == 0 ? 1000 : static_cast<int>(_readTimeoutMs));
-            _cv.wait_for(lock, timeout, [this] {
+            const auto ready = [this] {
                 return ReadInterrupted() || _aborted || _finished || _cursor < static_cast<int64_t>(_data.size());
-            });
-
-            if (_cursor >= static_cast<int64_t>(_data.size()) && !ReadInterrupted() && !_aborted && !_finished &&
-                _readTimeoutMs != 0)
+            };
+            // The transport owns the network deadline and may resume a broken
+            // transfer. While a user callback runs, however, the worker cannot
+            // make progress and may need a lock held by the reader.
+            if (_workerInCallback)
             {
-                // BASS_CONFIG_NET_READTIMEOUT expired: treat the transfer as dead.
-                _aborted = true;
-                _error = BASS_ERROR_TIMEOUT;
-                _cancel->store(true);
-                _cv.notify_all();
-                return 0;
+                const auto timeout = std::chrono::milliseconds(_readTimeoutMs == 0 ? 30000 : _readTimeoutMs);
+                if (!_cv.wait_for(lock, timeout, [&] { return ready() || !_workerInCallback; }))
+                    return 0;
+            }
+            else
+            {
+                _cv.wait(lock, [&] { return ready() || _workerInCallback; });
             }
         }
     }
@@ -345,7 +347,7 @@ public:
             return false;
         }
         std::unique_lock lock(_mutex);
-        if (offset > static_cast<int64_t>(_data.size()) && !_finished)
+        if (offset > static_cast<int64_t>(_data.size()) && !_finished && !OnWorker())
         {
             const auto timeout = std::chrono::milliseconds(_readTimeoutMs == 0 ? 30000 : _readTimeoutMs);
             _cv.wait_for(lock, timeout, [this, offset] {
@@ -499,14 +501,27 @@ private:
     {
         struct Restore {
             const IoSource* previous;
-            ~Restore() { callbackSource = previous; }
-        } guard{callbackSource};
+            UrlSource* worker;
+            ~Restore()
+            {
+                callbackSource = previous;
+                if (worker) worker->SetWorkerInCallback(false);
+            }
+        } guard{callbackSource, OnWorker() ? this : nullptr};
         callbackSource = this;
+        if (guard.worker) SetWorkerInCallback(true);
         proc(data, bytes, user);
     }
 public:
     inline static thread_local const IoSource* callbackSource = nullptr;
 private:
+    void SetWorkerInCallback(bool active)
+    {
+        std::lock_guard lock(_mutex);
+        _workerInCallback = active;
+        _cv.notify_all();
+    }
+
     bool ReadInterrupted() const
     {
         return _readGeneration && _readGeneration->load() != _expectedGeneration;
@@ -534,18 +549,24 @@ private:
         }
     }
 
-    void AppendBody(const std::string_view& data)
+    bool AppendBody(const std::string_view& data)
     {
         DOWNLOADPROC* proc = nullptr;
         void* user = nullptr;
         {
             std::lock_guard lock(_mutex);
-            if (_aborted)
+            // Do not hand HTTP error/redirect pages to the audio decoder or
+            // the caller's cache writer, even if the body is playable audio.
+            if (_aborted || !HttpStatusOk(_httpStatus) || (_resumeFrom > 0 && !_resumeAccepted))
             {
-                return;
+                return !_aborted;
+            }
+            if (_resumeFrom > 0 && data.size() > static_cast<uint64_t>(_total) - _data.size())
+            {
+                _error = BASS_ERROR_FILEOPEN;
+                return false;
             }
             _data.insert(_data.end(), data.begin(), data.end());
-            _bodySeen = true;
             proc = _proc;
             user = _user;
         }
@@ -554,22 +575,45 @@ private:
         {
             InvokeDownload(proc, data.data(), static_cast<DWORD>(data.size()), user);
         }
+        return true;
     }
 
     bool OnHeader(const std::string_view& line)
     {
         bool statusReady = false;
+        bool rejected = false;
         {
             std::lock_guard lock(_mutex);
             statusReady = ParseHeaderLine(line);
+            if (statusReady && _resumeFrom > 0 && _httpStatus == 206)
+            {
+                _resumeAccepted = !_encoded && _responseRange == "bytes " + std::to_string(_resumeFrom) + "-" +
+                    std::to_string(_total - 1) + "/" + std::to_string(_total) &&
+                    (_responseLength == -1 || _responseLength == _total - _resumeFrom) &&
+                    (_validator.empty() || (_validatorIsETag ? _responseETag : _responseModified) == _validator);
+                rejected = !_resumeAccepted;
+            }
+            else if (statusReady && _resumeFrom > 0 && _httpStatus >= 200 && _httpStatus < 300)
+            {
+                // A server that ignored the range (or changed the entity)
+                // may send a full 200 response. Never append it to the prefix.
+                rejected = true;
+            }
+            if (statusReady && (_httpStatus >= 400 || rejected))
+            {
+                // The request has already failed. Do not wait for an error
+                // body that may never arrive. Let curl follow redirects.
+                _error = BASS_ERROR_FILEOPEN;
+                rejected = true;
+            }
         }
-        if (statusReady)
+        if (statusReady && _resumeFrom == 0)
         {
             // Delivered before the first body block reaches the client: a caller
             // may detach the callback right after BASS_StreamCreateURL returns.
             FireStatus();
         }
-        return !_cancel->load();
+        return !rejected && !_cancel->load();
     }
 
     // Returns true when the header block just ended. Caller holds the lock.
@@ -593,9 +637,15 @@ private:
             _headers.clear();
             _headers.append(text);
             _headers.push_back('\0');
-            _total = -1;
+            if (_resumeFrom == 0) _total = -1;
+            _responseLength = -1;
+            _responseRange.clear();
+            _responseETag.clear();
+            _responseModified.clear();
+            _acceptRanges = false;
+            _encoded = false;
+            _resumeAccepted = false;
             _httpStatus = 0;
-            _bodySeen = false;
             // Each response has its own header block: the final one must be
             // delivered even after a redirect.
             if (_headersDelivered)
@@ -637,52 +687,152 @@ private:
             {
                 value.erase(value.begin());
             }
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+            {
+                value.pop_back();
+            }
             if (name == "content-length")
             {
-                _total = std::atoll(value.c_str());
+                int64_t length = 0;
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, length);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && length >= 0)
+                {
+                    _responseLength = length;
+                    if (_resumeFrom == 0) _total = length;
+                }
             }
+            else if (name == "accept-ranges") _acceptRanges = value == "bytes";
+            else if (name == "content-range") _responseRange = std::move(value);
+            else if (name == "etag") _responseETag = std::move(value);
+            else if (name == "last-modified") _responseModified = std::move(value);
+            else if (name == "content-encoding") _encoded = !value.empty() && value != "identity";
         }
         return false;
+    }
+
+    static bool HttpStatusOk(int status)
+    {
+        return status == 0 || (status >= 200 && status < 300);
+    }
+
+    static int DownloadError(cpr::ErrorCode code)
+    {
+        using cpr::ErrorCode;
+        switch (code)
+        {
+            case ErrorCode::OPERATION_TIMEDOUT:
+                return BASS_ERROR_TIMEOUT;
+            case ErrorCode::UNSUPPORTED_PROTOCOL:
+                return BASS_ERROR_PROTOCOL;
+            case ErrorCode::SSL_CONNECT_ERROR:
+            case ErrorCode::SSL_CERTPROBLEM:
+            case ErrorCode::PEER_FAILED_VERIFICATION:
+            case ErrorCode::SSL_CACERT_BADFILE:
+            case ErrorCode::SSL_ISSUER_ERROR:
+                return BASS_ERROR_SSL;
+            case ErrorCode::OUT_OF_MEMORY:
+                return BASS_ERROR_MEM;
+            default:
+                // BASS uses FILEOPEN for an unreachable or rejecting host.
+                return BASS_ERROR_FILEOPEN;
+        }
+    }
+
+    bool CanResume(cpr::ErrorCode code, bool readTimedOut) const
+    {
+        using cpr::ErrorCode;
+        return !_aborted && _error == BASS_OK && _httpStatus == 200 && _acceptRanges && !_encoded &&
+               !_data.empty() && _total > static_cast<int64_t>(_data.size()) &&
+               (readTimedOut || code == ErrorCode::PARTIAL_FILE || code == ErrorCode::RECV_ERROR ||
+                code == ErrorCode::OPERATION_TIMEDOUT);
+    }
+
+    cpr::Response DownloadAttempt(const std::string& agent, bool& readTimedOut, const cpr::Url& url)
+    {
+        using Clock = std::chrono::steady_clock;
+        std::optional<Clock::time_point> lastBody;
+        readTimedOut = false;
+        // The first attempt is bounded by Start before any body arrives.
+        // Bound waiting for the resumed response as well, including headers.
+        if (_resumeFrom > 0) lastBody = Clock::now();
+        const DWORD idleMs = _resumeFrom > 0 && _readTimeoutMs == 0
+            ? (_connectTimeoutMs == 0 ? 30000 : _connectTimeoutMs) : _readTimeoutMs;
+        cpr::Session session;
+        session.SetUrl(url);
+        if (_allowUntrusted)
+        {
+            session.SetSslOptions(cpr::Ssl(cpr::ssl::VerifyPeer{false}, cpr::ssl::VerifyHost{true}));
+        }
+        session.SetRedirect(cpr::Redirect{_resumeFrom == 0});
+        session.SetUserAgent(cpr::UserAgent{agent});
+        session.SetAcceptEncoding(cpr::AcceptEncoding{cpr::AcceptEncodingMethods::identity});
+        if (_resumeFrom > 0)
+        {
+            cpr::Header headers{{"Range", "bytes=" + std::to_string(_resumeFrom) + "-"}};
+            if (!_validator.empty()) headers["If-Range"] = _validator;
+            session.SetHeader(headers);
+        }
+        session.SetConnectTimeout(
+            cpr::ConnectTimeout{static_cast<int>(_connectTimeoutMs == 0 ? 30000 : _connectTimeoutMs)});
+        // Curl's low-speed limit measures rate, not time since the last byte:
+        // a large prefix can mask a stalled transfer long after the deadline.
+        // Bound idle time on the worker even when nobody is decoding the stream.
+        session.SetCancellationParam(_cancel);
+        session.SetProgressCallback(cpr::ProgressCallback{
+            [idleMs, &lastBody, &readTimedOut](auto, auto, auto, auto, intptr_t) {
+                readTimedOut = idleMs != 0 && lastBody &&
+                               Clock::now() - *lastBody >= std::chrono::milliseconds(idleMs);
+                return !readTimedOut;
+            }});
+        session.SetHeaderCallback(
+            cpr::HeaderCallback{[this](const std::string_view& line, intptr_t) { return OnHeader(line); }});
+        std::shared_ptr<std::atomic_bool> cancel = _cancel;
+        session.SetWriteCallback(cpr::WriteCallback{[this, cancel, &lastBody](const std::string_view& data, intptr_t) {
+            if (!AppendBody(data)) return false;
+            // Time spent in DOWNLOADPROC is not network idle time.
+            if (!data.empty()) lastBody = Clock::now();
+            // The callback can free the stream; use the local cancellation copy.
+            return !cancel->load();
+        }});
+        return session.Get();
     }
 
     void DownloadThread()
     {
         currentWorker = this;
         const std::string agent = Config().GetString(BASS_CONFIG_NET_AGENT).value_or("baol/0.1");
-        cpr::Session session;
-        session.SetUrl(cpr::Url{_url});
-        session.SetRedirect(cpr::Redirect{true});
-        session.SetUserAgent(cpr::UserAgent{agent});
-        session.SetConnectTimeout(
-            cpr::ConnectTimeout{static_cast<int>(_connectTimeoutMs == 0 ? 30000 : _connectTimeoutMs)});
-        // Abort the transfer when it stalls for BASS_CONFIG_NET_READTIMEOUT.
-        session.SetLowSpeed(
-            cpr::LowSpeed{1, static_cast<int>((_readTimeoutMs == 0 ? 10000 : _readTimeoutMs) / 1000 + 1)});
-        session.SetCancellationParam(_cancel);
-        session.SetHeaderCallback(
-            cpr::HeaderCallback{[this](const std::string_view& line, intptr_t) { return OnHeader(line); }});
-        std::shared_ptr<std::atomic_bool> cancel = _cancel;
-        session.SetWriteCallback(cpr::WriteCallback{[this, cancel](const std::string_view& data, intptr_t) {
-            AppendBody(data);
-            // `this` may already be gone if the user freed the stream inside the
-            // callback; only the local copy is touched from here.
-            return !cancel->load();
-        }});
-        cpr::Response response = session.Get();
-
+        bool readTimedOut = false;
+        const auto first = DownloadAttempt(agent, readTimedOut, cpr::Url{_url});
+        auto transportError = first.error.code;
         {
             std::lock_guard lock(_mutex);
-            const bool httpOk = _httpStatus == 0 || (_httpStatus >= 200 && _httpStatus < 300);
-            const bool transportOk = response.error.code == cpr::ErrorCode::OK;
-            _completed = transportOk && httpOk && !_aborted;
-            if (!_completed)
+            if (!first.url.str().empty() && CanResume(transportError, readTimedOut))
             {
-                _error = transportOk ? BASS_ERROR_NONET : BASS_ERROR_TIMEOUT;
+                _resumeFrom = static_cast<int64_t>(_data.size());
+                _validatorIsETag = !_responseETag.empty() && _responseETag.front() == '"';
+                _validator = _validatorIsETag ? _responseETag : _responseModified;
+            }
+        }
+        // Retry exactly the resolved resource, without following new redirects:
+        // even a matching ETag is not meaningful across different URLs.
+        // Never replay the prefix or emit the terminal callback between attempts.
+        if (_resumeFrom > 0 && !_cancel->load())
+            transportError = DownloadAttempt(agent, readTimedOut, first.url).error.code;
+        {
+            std::lock_guard lock(_mutex);
+            const bool httpOk = HttpStatusOk(_httpStatus);
+            const bool resumed = _resumeFrom == 0 ||
+                (_resumeAccepted && static_cast<int64_t>(_data.size()) == _total);
+            _completed = transportError == cpr::ErrorCode::OK && httpOk && resumed && !_aborted && _error == BASS_OK;
+            if (!_completed && _error == BASS_OK)
+            {
+                _error = readTimedOut ? BASS_ERROR_TIMEOUT : DownloadError(transportError);
             }
             _finished = true;
         }
         _cv.notify_all();
-        FireStatus();
+        if (_resumeFrom == 0) FireStatus();
 
         DOWNLOADPROC* proc = nullptr;
         void* user = nullptr;
@@ -713,6 +863,7 @@ private:
     void* _user = nullptr;
     const DWORD _connectTimeoutMs;
     const DWORD _readTimeoutMs;
+    const bool _allowUntrusted;
     const std::shared_ptr<std::atomic_bool> _cancel;
 
     mutable std::mutex _mutex;
@@ -722,13 +873,23 @@ private:
     uint64_t _expectedGeneration = 0;
     int64_t _cursor = 0;
     int64_t _total = -1;
+    int64_t _responseLength = -1;
+    int64_t _resumeFrom = 0;
+    bool _acceptRanges = false;
+    bool _encoded = false;
+    bool _resumeAccepted = false;
+    bool _validatorIsETag = false;
+    std::string _responseRange;
+    std::string _responseETag;
+    std::string _responseModified;
+    std::string _validator;
     bool _finished = false;
     bool _aborted = false;
     bool _completed = false;
-    bool _bodySeen = false;
     bool _statusDelivered = false;
     bool _headersDelivered = false;
     bool _terminalDelivered = false;
+    bool _workerInCallback = false;
     int _httpStatus = 0;
     int _error = BASS_OK;
     std::string _headers;
@@ -786,6 +947,9 @@ std::shared_ptr<IoSource> OpenUrlSource(const std::string& url,
         {
             *errorOut = ErrorSlot();
         }
+        // No handle was returned, so the caller may immediately destroy its
+        // DOWNLOADPROC state. Wait for any terminal/status callback first.
+        source->Shutdown();
         return nullptr;
     }
     return source;

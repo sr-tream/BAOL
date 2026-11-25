@@ -507,6 +507,40 @@ ctest --test-dir build/linux-native --output-on-failure
 They run against OpenAL-Soft's null backend (`BASS_Init(0, …)`), so they work on
 headless machines.
 
+### HTTP and TLS faults
+
+The native Unix shared build registers `baol_network_faults` when Python 3 and
+the OpenSSL CLI are available. It serves WAV files on loopback and exercises
+TCP resets, HTTP errors, no response, and stalls, premature closes and
+recovery after a partial download. A local TLS listener presents a fresh
+self-signed certificate; the DNS case uses the system resolver with a reserved
+`.invalid` hostname. No external audio service is needed.
+
+```bash
+ctest --test-dir build/linux-native-shared -R '^baol_network_faults$' --output-on-failure
+python3 tests/run_network_faults.py --reference /path/to/libbass.so
+```
+
+BAOL reports failed opens as `BASS_ERROR_FILEOPEN` for DNS, connection and HTTP
+failures, `BASS_ERROR_TIMEOUT` for a real timeout and `BASS_ERROR_SSL` for TLS
+validation/handshake failures. HTTP error bodies never reach the audio sink.
+On a mid-download drop or read timeout, BAOL can make one attempt to resume the
+same resolved URL, without following new redirects. The server must advertise
+`Accept-Ranges: bytes` and a known length for an uncompressed response.
+BAOL sends `Range` from the first missing byte and
+`If-Range` when an entity validator is available. The response must be a
+matching `206 Partial Content`. Without an entity validator, a same-length
+replacement at the same URL cannot be detected. If recovery fails, the stream
+disconnects and the partial download does not look complete. There is no retry
+on a mirror.
+
+`BASS_SetConfig(BASS_CONFIG_BAOL_TLS_ALLOW_UNTRUSTED, 1)` lets new HTTPS streams
+accept a server's self-signed certificate without a CA file. The option is off
+by default. It disables certificate trust verification (not just for
+self-signed certificates), so it exposes those streams to impersonation even
+though name matching remains enabled. Use it only in controlled environments.
+Set it back to `0` to restore normal certificate verification for new streams.
+
 ### ThreadSanitizer
 
 ```bash

@@ -315,7 +315,7 @@ extern "C"
 
         if (offset != 0 && !io->Seek(static_cast<int64_t>(offset)))
         {
-            io->Abort();
+            io->Shutdown();
             SetError(BASS_ERROR_POSITION);
             return 0;
         }
@@ -325,13 +325,13 @@ extern "C"
                                      (flags & BASS_MP3_IGNOREDELAY) != 0);
         if (!decoder)
         {
-            io->Abort();
+            io->Shutdown();
             SetError(error);
             return 0;
         }
         if ((flags & BASS_SAMPLE_3D) != 0 && decoder->Channels() != 1)
         {
-            io->Abort();
+            io->Shutdown();
             SetError(BASS_ERROR_FORMAT);
             return 0;
         }

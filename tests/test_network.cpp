@@ -906,15 +906,6 @@ TEST_CASE("network stream errors are reported instead of hanging", "[net]")
 {
     bass_test::Device device(0);
 
-    SECTION("closed port")
-    {
-        // Nothing listens on port 1.
-        const HSTREAM stream = BASS_StreamCreateURL("http://127.0.0.1:1/none.wav", 0, 0, nullptr, nullptr);
-        REQUIRE(stream == 0);
-        const int error = BASS_ErrorGetCode();
-        REQUIRE((error == BASS_ERROR_NONET || error == BASS_ERROR_TIMEOUT));
-    }
-
     SECTION("not an audio file")
     {
         fixtures::HttpServer server;
