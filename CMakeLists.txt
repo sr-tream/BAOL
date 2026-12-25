@@ -225,6 +225,8 @@ target_link_libraries(BAOL
     PRIVATE cpr::cpr baol_miniaudio)
 
 if(WIN32)
+    # cpr includes windows.h before bass.h can define this.
+    target_compile_definitions(BAOL PRIVATE NOMINMAX)
     target_link_libraries(BAOL PRIVATE winmm ole32 uuid)
 endif()
 if(APPLE)
