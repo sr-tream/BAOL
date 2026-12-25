@@ -568,6 +568,12 @@ private:
             }
             if (_cursor < kUnsizedWindow / 2)
             {
+                // The client may only be saving a decoding channel through its
+                // DOWNLOADPROC, never reading it: holding would never end.
+                if (_proc != nullptr && (_flags & BASS_STREAM_DECODE) != 0)
+                {
+                    return true;
+                }
                 // Hold the transfer until enough is played. Polling is fine: at
                 // least half of the window is still buffered for the reader.
                 _cv.wait_for(lock, std::chrono::milliseconds(500));

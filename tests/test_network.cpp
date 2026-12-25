@@ -941,6 +941,30 @@ TEST_CASE("a body without a length is buffered in a bounded window", "[net]")
     }
 }
 
+TEST_CASE("an unread decode channel still downloads a body without a length", "[net]")
+{
+    bass_test::Device device(0);
+    const auto body = fixtures::MakeWav(44100, 2, 110.0);
+    REQUIRE(body.size() > (16u << 20));
+    fixtures::HttpServer server;
+    server.SetBody(body);
+    server.OmitContentLength();
+    REQUIRE(server.Start());
+    DownloadRecord record;
+    const HSTREAM stream = BASS_StreamCreateURL(server.Url().c_str(), 0, BASS_STREAM_DECODE,
+                                                &DownloadRecord::Proc, &record);
+    REQUIRE(stream != 0);
+    REQUIRE(fixtures::WaitFor([&record] {
+        std::lock_guard lock(record.mutex);
+        return record.endCalls == 1;
+    }, 8000));
+    {
+        std::lock_guard lock(record.mutex);
+        CHECK(record.body == body);
+    }
+    REQUIRE(BASS_StreamFree(stream));
+}
+
 TEST_CASE("a truncated transfer is reported as incomplete", "[net]")
 {
     bass_test::Device device(0);
