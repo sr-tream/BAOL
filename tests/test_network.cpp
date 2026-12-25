@@ -965,6 +965,41 @@ TEST_CASE("an unread decode channel still downloads a body without a length", "[
     REQUIRE(BASS_StreamFree(stream));
 }
 
+TEST_CASE("network blocks may split a header or a sample", "[net][codec]")
+{
+    bass_test::Device device(0);
+    std::vector<uint8_t> body;
+    SECTION("stereo WAV") { body = fixtures::MakeWav(44100, 2, 1.0); }
+    SECTION("FLAC")
+    {
+        std::ifstream file(bass_test::TestDataPath("tone_stereo_44100.flac"), std::ios::binary);
+        body.assign(std::istreambuf_iterator<char>{file}, {});
+    }
+    REQUIRE(body.size() > 4096);
+    const HSTREAM local = BASS_StreamCreateFile(TRUE, body.data(), 0, body.size(), BASS_STREAM_DECODE);
+    REQUIRE(local != 0);
+    const auto expected = bass_test::DrainChannel(local);
+    REQUIRE(BASS_StreamFree(local));
+
+    // The reader has to run dry at the odd offset before the rest arrives.
+    for (const size_t split : {size_t(3), size_t(4001)})
+    {
+        INFO("split at byte " << split);
+        fixtures::HttpServer server;
+        server.SetBody(body);
+        server.PauseAfter(split);
+        REQUIRE(server.Start());
+        auto release = std::async(std::launch::async, [&server] {
+            std::this_thread::sleep_for(200ms);
+            server.ReleaseBody();
+        });
+        const HSTREAM stream = BASS_StreamCreateURL(server.Url().c_str(), 0, BASS_STREAM_DECODE, nullptr, nullptr);
+        REQUIRE(stream != 0);
+        CHECK(bass_test::DrainChannel(stream) == expected);
+        REQUIRE(BASS_StreamFree(stream));
+    }
+}
+
 TEST_CASE("a truncated transfer is reported as incomplete", "[net]")
 {
     bass_test::Device device(0);

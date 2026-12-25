@@ -196,6 +196,22 @@ public:
         config.ditherMode = ma_dither_mode_none;
         config.channelMixMode = ma_channel_mix_mode_simple;
 
+        bool hasFrameCount = false;
+        if (IsUrlSource(_source.get()))
+        {
+            char magic[4]{};
+            const auto is = [&magic](const char* tag) { return std::memcmp(magic, tag, sizeof(magic)) == 0; };
+            _fullReads = true;
+            ReadSource(magic, sizeof(magic));
+            _source->Seek(0);
+            hasFrameCount = is("RIFF") || is("RF64") || is("riff") || is("fLaC");
+            // miniaudio takes a short read for the end of the data, but a URL
+            // returns what has arrived so far: a WAV would lose a part of a
+            // frame, and a header would be rejected. MP3 copes with short reads
+            // and asks for 64 KiB at once, too much to wait for on a live stream.
+            _fullReads = hasFrameCount || is("RIFX") || is("FORM") || is("OggS");
+        }
+
         const ma_result result = ma_decoder_init(&MaDecoder::OnRead, &MaDecoder::OnSeek, this, &config, &_decoder);
         if (result != MA_SUCCESS)
         {
@@ -221,23 +237,11 @@ public:
         {
             ApplyMp3Gapless();
         }
-        if (IsUrlSource(_source.get()))
+        if (hasFrameCount)
         {
             // WAV and FLAC expose a frame count from their header. Do not ask
             // miniaudio for an MP3 length here: without Xing it scans the file.
-            const auto savedCursor = _source->Tell();
-            char magic[4]{};
-            if (_source->Seek(0))
-            {
-                const auto count = _source->Read(magic, sizeof(magic));
-                _source->Seek(savedCursor);
-                if (count == sizeof(magic) &&
-                    (!std::memcmp(magic, "RIFF", 4) || !std::memcmp(magic, "RF64", 4) ||
-                     !std::memcmp(magic, "riff", 4) || !std::memcmp(magic, "fLaC", 4)))
-                {
-                    _headerFrames = LengthFrames();
-                }
-            }
+            _headerFrames = LengthFrames();
         }
         return true;
     }
@@ -456,6 +460,21 @@ public:
     }
 
 private:
+    size_t ReadSource(void* buffer, size_t bytes)
+    {
+        size_t got = _source->Read(buffer, bytes);
+        while (_fullReads && got > 0 && got < bytes)
+        {
+            const size_t more = _source->Read(static_cast<uint8_t*>(buffer) + got, bytes - got);
+            if (more == 0)
+            {
+                break;
+            }
+            got += more;
+        }
+        return got;
+    }
+
     void SkipLeadingFrames()
     {
         const size_t chunkFrames = 4096;
@@ -486,7 +505,7 @@ private:
         {
             return MA_AT_END;
         }
-        const size_t got = self->_source->Read(buffer, bytesToRead);
+        const size_t got = self->ReadSource(buffer, bytesToRead);
         if (bytesRead != nullptr)
         {
             *bytesRead = got;
@@ -550,6 +569,7 @@ private:
     uint32_t _rate = 44100;
     bool _atEnd = false;
     bool _seekTableTried = false;
+    bool _fullReads = false;
     int64_t _probedFrames = 0;
     int64_t _headerFrames = -1;
     uint64_t _skipFrames = 0;
