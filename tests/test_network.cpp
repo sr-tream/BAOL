@@ -191,7 +191,8 @@ TEST_CASE("A pending HTTP seek does not block setters and the latest seek wins",
     REQUIRE(state == AL_PLAYING);
     REQUIRE(CompleteBeforeBody(server, [=] { return BASS_ChannelSetPosition(stream, first, BASS_POS_BYTE); }));
     alGetSourcei(source, AL_SOURCE_STATE, &state);
-    CHECK(state == AL_PAUSED);
+    // Paused, or already stopped if its queue ran dry before the seek.
+    CHECK(state != AL_PLAYING);
     REQUIRE(fixtures::WaitFor([=] { return BASS_ChannelIsActive(stream) == BASS_ACTIVE_STALLED; }));
     REQUIRE(fixtures::WaitFor([=] { return BAOL_TestNetworkSeekInFlight(stream); }));
     REQUIRE(CompleteBeforeBody(server, [=] {
