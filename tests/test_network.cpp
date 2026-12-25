@@ -869,6 +869,78 @@ TEST_CASE("a decode-only download can be cached and reopened as an async file", 
     server.Stop();
 }
 
+TEST_CASE("a body without a length is buffered in a bounded window", "[net]")
+{
+    constexpr QWORD window = 16 << 20;
+    bass_test::Device device(0);
+    // 8-bit mono: a sample never spans two network blocks.
+    auto body = fixtures::MakeWav(44100, 1, 480.0);
+    body[28] = 0x44; body[29] = 0xAC; body[30] = body[31] = 0;  // byte rate
+    body[32] = 1;                                                 // block align
+    body[34] = 8;                                                 // bits per sample
+    REQUIRE(body.size() > 2 * window);
+    fixtures::HttpServer server;
+    server.SetBody(body);
+    server.OmitContentLength();
+    REQUIRE(server.Start());
+    const HSTREAM stream = BASS_StreamCreateURL(server.Url().c_str(), 0, BASS_STREAM_DECODE, nullptr, nullptr);
+    REQUIRE(stream != 0);
+
+    // Nothing is read, so the transfer has to stop at the window.
+    const auto downloaded = [=] { return BASS_StreamGetFilePosition(stream, BASS_FILEPOS_DOWNLOAD); };
+    REQUIRE(fixtures::WaitFor([&] { return downloaded() > window / 2; }, 8000));
+    std::this_thread::sleep_for(700ms);
+    const QWORD held = downloaded();
+    CHECK(held <= window);
+    CHECK(BASS_StreamGetFilePosition(stream, BASS_FILEPOS_CONNECTED) == 1);
+
+    SECTION("reading resumes the transfer and loses nothing")
+    {
+        const HSTREAM local = BASS_StreamCreateFile(TRUE, body.data(), 0, body.size(), BASS_STREAM_DECODE);
+        REQUIRE(local != 0);
+        const auto expected = bass_test::DrainChannel(local, 128u << 20);
+        REQUIRE(BASS_StreamFree(local));
+        const size_t total = body.size() - 44;
+        REQUIRE(expected.size() == total);
+        std::vector<int16_t> pcm(total);
+        size_t size = 0;
+        QWORD lastPosition = 0;
+        bool monotonic = true;
+        while (size < pcm.size())
+        {
+            const DWORD got = BASS_ChannelGetData(
+                stream, pcm.data() + size,
+                static_cast<DWORD>(std::min<size_t>(1 << 20, (total - size) * sizeof(int16_t))));
+            if (got == static_cast<DWORD>(-1) || got == 0)
+            {
+                break;
+            }
+            size += got / sizeof(int16_t);
+            const QWORD position = BASS_StreamGetFilePosition(stream, BASS_FILEPOS_CURRENT);
+            monotonic = monotonic && position >= lastPosition;
+            lastPosition = position;
+        }
+        CHECK(monotonic);
+        REQUIRE(size == total);
+        CHECK(std::equal(pcm.begin(), pcm.end(), expected.begin()));
+        REQUIRE(fixtures::WaitFor([=] {
+            return BASS_StreamGetFilePosition(stream, BASS_FILEPOS_CONNECTED) == 0;
+        }));
+        CHECK(downloaded() == body.size());
+        CHECK(BASS_StreamGetFilePosition(stream, BASS_FILEPOS_END) == body.size());
+        // The start is gone.
+        CHECK_FALSE(BASS_ChannelSetPosition(stream, 0, BASS_POS_BYTE));
+        REQUIRE(BASS_StreamFree(stream));
+    }
+
+    SECTION("freeing the stream cancels a held transfer")
+    {
+        const auto start = std::chrono::steady_clock::now();
+        REQUIRE(BASS_StreamFree(stream));
+        CHECK(std::chrono::steady_clock::now() - start < 2s);
+    }
+}
+
 TEST_CASE("a truncated transfer is reported as incomplete", "[net]")
 {
     bass_test::Device device(0);

@@ -132,6 +132,8 @@ public:
     // When set, only `bytes` of the body are sent while Content-Length still
     // declares the full size: a truncated transfer.
     void SetTruncateAt(size_t bytes) { _truncateAt = bytes; }
+    // Leaves Content-Length out: the body ends when the connection closes.
+    void OmitContentLength() { _omitLength = true; }
     // Hold the response open after a prefix until the test releases the body.
     void PauseAfter(size_t bytes) { _pauseAfter = bytes; }
     void ReleaseBody()
@@ -287,7 +289,10 @@ private:
         const size_t bodySize = _truncateAt > 0 ? std::min(_truncateAt, _body.size()) : _body.size();
         std::string header = "HTTP/1.1 200 OK\r\n";
         header += "Content-Type: " + _contentType + "\r\n";
-        header += "Content-Length: " + std::to_string(declaredSize) + "\r\n";
+        if (!_omitLength)
+        {
+            header += "Content-Length: " + std::to_string(declaredSize) + "\r\n";
+        }
         header += "Connection: close\r\n";
         for (const auto& extra : _extraHeaders)
         {
@@ -357,6 +362,7 @@ private:
     std::chrono::milliseconds _chunkDelay{0};
     size_t _chunkSize = 0;
     size_t _truncateAt = 0;
+    bool _omitLength = false;
     size_t _pauseAfter = 0;
     std::mutex _bodyMutex;
     std::condition_variable _bodyCv;

@@ -347,25 +347,25 @@ public:
             return false;
         }
         std::unique_lock lock(_mutex);
-        if (offset > static_cast<int64_t>(_data.size()) && !_finished && !OnWorker())
+        if (offset > Received() && !_finished && !OnWorker())
         {
             const auto timeout = std::chrono::milliseconds(_readTimeoutMs == 0 ? 30000 : _readTimeoutMs);
             _cv.wait_for(lock, timeout, [this, offset] {
-                return ReadInterrupted() || _aborted || _finished || offset <= static_cast<int64_t>(_data.size());
+                return ReadInterrupted() || _aborted || _finished || offset <= Received();
             });
         }
-        if (ReadInterrupted() || offset > static_cast<int64_t>(_data.size()))
+        if (ReadInterrupted() || offset < _dropped || offset > Received())
         {
             return false;
         }
-        _cursor = offset;
+        _cursor = offset - _dropped;
         return true;
     }
 
     int64_t Tell() const override
     {
         std::lock_guard lock(_mutex);
-        return _cursor;
+        return _dropped + _cursor;
     }
 
     int64_t Length() const override
@@ -385,7 +385,7 @@ public:
         // successfully; a truncated transfer must not look complete.
         if (_completed)
         {
-            return static_cast<int64_t>(_data.size());
+            return Received();
         }
         return -1;
     }
@@ -393,7 +393,7 @@ public:
     int64_t Downloaded() const override
     {
         std::lock_guard lock(_mutex);
-        return static_cast<int64_t>(_data.size());
+        return Received();
     }
 
     bool Connected() const override
@@ -405,7 +405,7 @@ public:
     std::unique_ptr<IoSource> CompletedView(const std::atomic<bool>& closing) override
     {
         std::lock_guard lock(_mutex);
-        if (!_completed)
+        if (!_completed || _dropped > 0)
         {
             return {};
         }
@@ -549,12 +549,43 @@ private:
         }
     }
 
+    // Body bytes received so far, including the dropped ones. Caller holds the lock.
+    int64_t Received() const { return _dropped + static_cast<int64_t>(_data.size()); }
+
+    // Makes room for `bytes` more. Returns false when the transfer was aborted.
+    bool ReserveBody(std::unique_lock<std::mutex>& lock, size_t bytes)
+    {
+        // Growing the vector copies everything downloaded so far while readers
+        // wait for the lock. Reserve the announced length up front, but bounded:
+        // the server controls it.
+        _data.reserve(static_cast<size_t>(_total < 0 ? kUnsizedWindow : std::min(_total, kMaxReserve)));
+        // A body without a length may be an endless radio stream.
+        while (_total < 0 && static_cast<int64_t>(_data.size() + bytes) > kUnsizedWindow)
+        {
+            if (_aborted)
+            {
+                return false;
+            }
+            if (_cursor < kUnsizedWindow / 2)
+            {
+                // Hold the transfer until enough is played. Polling is fine: at
+                // least half of the window is still buffered for the reader.
+                _cv.wait_for(lock, std::chrono::milliseconds(500));
+                continue;
+            }
+            _data.erase(_data.begin(), _data.begin() + static_cast<std::ptrdiff_t>(_cursor));
+            _dropped += _cursor;
+            _cursor = 0;
+        }
+        return true;
+    }
+
     bool AppendBody(const std::string_view& data)
     {
         DOWNLOADPROC* proc = nullptr;
         void* user = nullptr;
         {
-            std::lock_guard lock(_mutex);
+            std::unique_lock lock(_mutex);
             // Do not hand HTTP error/redirect pages to the audio decoder or
             // the caller's cache writer, even if the body is playable audio.
             if (_aborted || !HttpStatusOk(_httpStatus) || (_resumeFrom > 0 && !_resumeAccepted))
@@ -564,6 +595,10 @@ private:
             if (_resumeFrom > 0 && data.size() > static_cast<uint64_t>(_total) - _data.size())
             {
                 _error = BASS_ERROR_FILEOPEN;
+                return false;
+            }
+            if (!ReserveBody(lock, data.size()))
+            {
                 return false;
             }
             _data.insert(_data.end(), data.begin(), data.end());
@@ -857,6 +892,10 @@ private:
         }
     }
 
+    // Most of a body without Content-Length that is kept in memory.
+    static constexpr int64_t kUnsizedWindow = 16 << 20;
+    static constexpr int64_t kMaxReserve = 32 << 20;
+
     const std::string _url;
     const DWORD _flags;
     DOWNLOADPROC* _proc = nullptr;
@@ -869,9 +908,10 @@ private:
     mutable std::mutex _mutex;
     std::condition_variable _cv;
     std::vector<uint8_t> _data;
+    int64_t _dropped = 0;  // played bytes removed from the front of _data
     const std::atomic<uint64_t>* _readGeneration = nullptr; // under _mutex
     uint64_t _expectedGeneration = 0;
-    int64_t _cursor = 0;
+    int64_t _cursor = 0;   // index into _data
     int64_t _total = -1;
     int64_t _responseLength = -1;
     int64_t _resumeFrom = 0;

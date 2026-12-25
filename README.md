@@ -394,10 +394,15 @@ either impossible or where BASS's documentation leaves a choice.
   (holding an exclusive microphone would block the next session) and
   `BASS_ChannelPlay` reopens it. Freeing a recording handle from inside its own
   `RECORDPROC` is safe: the capture thread finishes and then releases the state.
-* **Memory.** A network stream keeps the bytes it has downloaded (BASS behaves
-  the same way) so that `BASS_StreamGetFilePosition` and backwards seeks work;
-  only the decoded PCM ring is bounded. Long live streams therefore grow with
-  their duration — call `BASS_StreamFree` when a stream is done.
+* **Memory.** A network stream with a `Content-Length` keeps the bytes it has
+  downloaded (BASS behaves the same way) so that backwards seeks work.
+  A stream without a length may be an endless radio, so at most 16 MiB of it is
+  kept. When the window is full, BAOL drops the played part, or holds the
+  transfer while less than half of the window is played. `DOWNLOADPROC` is
+  held as well: a client that only downloads such a body has to read the
+  channel. After a drop, backwards seeks fail when the decoder needs the
+  dropped part (WAV and MP3 rewind to the start first); the `BASS_FILEPOS_*`
+  values still count from the start of the body.
 * **`BASS_CONFIG_3DALGORITHM`** is accepted and ignored (OpenAL-Soft always
   mixes in high quality); `BASS_CONFIG_AM_DISABLE` is accepted for client
   portability.
@@ -591,7 +596,8 @@ they never share a type name, so both can be used in one binary.
 
 ## Known limitations
 
-* One download spool keeps the whole HTTP body in memory (see *Memory* above).
+* One download spool keeps the whole HTTP body in memory when its length is
+  known (see *Memory* above).
 * The push-buffer limit is a safety cap (4 MiB / twice `BASS_CONFIG_BUFFER`);
   BASS grows on demand. `BASS_ATTRIB_PUSH_LIMIT` lowers it.
 * Effects are per-channel software DSP; there is no global device-mix FX and no
