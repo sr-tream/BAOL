@@ -8,6 +8,9 @@
 
 #include "internal.hpp"
 
+// third_party/miniaudio_impl.c
+extern "C" void baol_build_mp3_seek_table(ma_decoder* decoder, ma_uint32 pointCount);
+
 namespace baol::impl
 {
 
@@ -337,6 +340,14 @@ public:
             return false;
         }
         const uint64_t target = frame + _skipFrames;
+        // Without a seek table miniaudio decodes an MP3 from the start on every
+        // seek. Building one reads the whole source, so do it only when a seek
+        // needs it, and never for a URL: it would wait for the download.
+        if (frame > 0 && !_seekTableTried && !IsUrlSource(_source.get()))
+        {
+            _seekTableTried = true;
+            baol_build_mp3_seek_table(&_decoder, 256);
+        }
         if (ma_decoder_seek_to_pcm_frame(&_decoder, target) != MA_SUCCESS)
         {
             return false;
@@ -538,6 +549,7 @@ private:
     uint32_t _channels = 1;
     uint32_t _rate = 44100;
     bool _atEnd = false;
+    bool _seekTableTried = false;
     int64_t _probedFrames = 0;
     int64_t _headerFrames = -1;
     uint64_t _skipFrames = 0;

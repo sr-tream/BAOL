@@ -288,6 +288,72 @@ TEST_CASE("MP3 decodes completely regardless of the read size", "[file][codec]")
     }
 }
 
+TEST_CASE("Seeking in a local MP3 does not decode it from the start", "[file][codec]")
+{
+    bass_test::Device device(0);
+    struct Reader
+    {
+        std::vector<uint8_t> data;
+        size_t cursor = 0;
+        size_t bytesRead = 0;
+    } reader;
+    {
+        // Repeat the audio frames after the ID3 and Info frames (offset 253).
+        std::ifstream mp3(bass_test::TestDataPath("tone_mono_44100.mp3"), std::ios::binary);
+        REQUIRE(mp3);
+        mp3.seekg(253);
+        const std::vector<uint8_t> frames{std::istreambuf_iterator<char>{mp3}, {}};
+        REQUIRE(frames.size() > 1024);
+        for (int i = 0; i < 200; ++i)
+        {
+            reader.data.insert(reader.data.end(), frames.begin(), frames.end());
+        }
+    }
+
+    BASS_FILEPROCS procs{};
+    procs.length = [](void* user) -> QWORD { return static_cast<Reader*>(user)->data.size(); };
+    procs.read = [](void* buffer, DWORD length, void* user) -> DWORD {
+        auto* r = static_cast<Reader*>(user);
+        const size_t amount = std::min<size_t>(r->data.size() - r->cursor, length);
+        std::memcpy(buffer, r->data.data() + r->cursor, amount);
+        r->cursor += amount;
+        r->bytesRead += amount;
+        return static_cast<DWORD>(amount);
+    };
+    procs.seek = [](QWORD offset, void* user) -> BOOL {
+        auto* r = static_cast<Reader*>(user);
+        if (offset > r->data.size())
+        {
+            return FALSE;
+        }
+        r->cursor = static_cast<size_t>(offset);
+        return TRUE;
+    };
+
+    const HSTREAM stream = BASS_StreamCreateFileUser(STREAMFILE_NOBUFFER, BASS_STREAM_DECODE, &procs, &reader);
+    REQUIRE(stream != 0);
+    const auto reference = bass_test::DrainChannel(stream, 64u << 20);
+    const size_t target = reference.size() * 9 / 10;
+
+    // The first seek builds the table.
+    REQUIRE(BASS_ChannelSetPosition(stream, target / 2 * sizeof(int16_t), BASS_POS_BYTE));
+    reader.bytesRead = 0;
+    REQUIRE(BASS_ChannelSetPosition(stream, target * sizeof(int16_t), BASS_POS_BYTE));
+    INFO("read " << reader.bytesRead << " of " << reader.data.size() << " bytes");
+    CHECK(reader.bytesRead < reader.data.size() / 10);
+
+    // The table must lead to the same samples as linear decoding.
+    for (const size_t from : {target, reference.size() / 3, reference.size() - 100, size_t(1000)})
+    {
+        INFO("from sample " << from);
+        REQUIRE(BASS_ChannelSetPosition(stream, from * sizeof(int16_t), BASS_POS_BYTE));
+        const auto rest = bass_test::DrainChannel(stream, 64u << 20);
+        REQUIRE(rest.size() == reference.size() - from);
+        CHECK(std::equal(rest.begin(), rest.end(), reference.begin() + static_cast<std::ptrdiff_t>(from)));
+    }
+    REQUIRE(BASS_StreamFree(stream));
+}
+
 TEST_CASE("decode from memory and from user file callbacks", "[file]")
 {
     bass_test::Device device(0);

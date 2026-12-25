@@ -373,6 +373,8 @@ either impossible or where BASS's documentation leaves a choice.
   Opening the file and inspecting its metadata still happen in the creation
   call; move creation off latency-sensitive threads. Without that flag,
   local playback seeks remain synchronous, as do decode-only seeks.
+  The first seek in a local MP3 (except to the start) reads the whole file to
+  build a seek table; later seeks don't decode the file from the start.
 * **Threading.** One feeder thread per initialised device drives output.
   URL and async file playback use an additional pump per channel. URL streams
   without header duration also use a metadata worker until completion.
